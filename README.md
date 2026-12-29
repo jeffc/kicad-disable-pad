@@ -10,7 +10,9 @@ It provides two toolbar/menu actions:
 - **Disable Pad** — removes selected pad(s) from every copper (`*.Cu`), solder paste (`F.Paste`, `B.Paste`), and solder mask (`F.Mask`, `B.Mask`) layer inside a native Undo commit while saving a reversible snapshot inside the board file.
 - **Enable Pad** — restores previously disabled pad(s) to their exact original layers, pad type, pad number, net name, and symbol pin metadata, either immediately from the current selection or via an interactive dialog with footprint filtering, pad-number / range entry, and board highlighting.
 
-https://github.com/user-attachments/assets/49493c69-72af-453d-aa35-a0e945111024
+
+https://github.com/user-attachments/assets/9a7391f3-0a6f-4eb2-973c-f7163aed91a8
+
 
 ## Compatibility
 
