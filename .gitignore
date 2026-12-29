@@ -1,0 +1,16 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# KiCad backups
+*.kicad_pcb-bak
+*-backups/
+
+# OS metadata
+.DS_Store
