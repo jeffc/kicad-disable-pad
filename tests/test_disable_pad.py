@@ -1,166 +1,336 @@
-"""End-to-end tests for the KiCad Disable Pad / Enable Pad plugin.
+"""End-to-end tests for the KiCad IPC API Disable Pad / Enable Pad plugin.
 
-Tests exercise pure core helpers, full ``pcbnew.SaveBoard`` -> ``pcbnew.LoadBoard``
-disk round-trips, real ``kicad-cli`` Gerber and DRC runs, ActionPlugin metadata,
-toolbar icon assets, and the installed KiCad 10 symlink.
+Pure unit tests run directly in Python. Integration tests launch the real
+**KiCad 11.0.0-rc1** ``kicad-cli api-server``, Gerber exporter, and DRC runner
+inside the official ``kicad/kicad:11.0.0-rc1`` Docker container.
 """
 
 from __future__ import annotations
 
+import ast
 import json
-import os
+import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 
-import pcbnew
+from kipy import KiCad
+from kipy.board_types import (
+    FootprintInstance,
+    PadStackType,
+    PadType,
+)
+from kipy.common_types import EmbeddedFile, EmbeddedFileType
+from kipy.geometry import Angle, Vector2
+from kipy.packaging.validate import validate_plugin
+from kipy.proto.board.board_types_pb2 import BoardLayer
+from kipy.proto.common.types import base_types_pb2
+from kipy.util.board_layer import canonical_name
 from PIL import Image
 import pytest
-
-# Prevent ActionPlugin.register() from firing KiCad's C++ PgmOrNull assert during tests.
-os.environ["DISABLE_PAD_NO_AUTO_REGISTER"] = "1"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from disable_pad import actions, core  # noqa: E402
+from disable_pad import core  # noqa: E402
 
-KICAD_SYMLINK_PATH = Path.home() / ".local/share/kicad/10.0/scripting/plugins/disable_pad"
-
-
-def _make_board_with_net(net_name: str = "SIG_A") -> tuple[pcbnew.BOARD, pcbnew.NETINFO_ITEM]:
-    """Create a minimal empty board with one named net and standard copper layers."""
-    board = pcbnew.BOARD()
-    board.SetCopperLayerCount(4)
-    net_info = pcbnew.NETINFO_ITEM(board, net_name)
-    board.Add(net_info)
-    return board, net_info
+KICAD_11_IMAGE = "kicad/kicad:11.0.0-rc1"
+HOST_IPC_SYMLINK_PATH = Path.home() / ".local/share/kicad/10.0/plugins/disable_pad"
 
 
-def _make_footprint(
-    board: pcbnew.BOARD,
-    reference: str,
-    position_mm: tuple[float, float] = (10.0, 10.0),
-) -> pcbnew.FOOTPRINT:
-    """Create and attach a footprint at ``position_mm`` on ``board``."""
-    footprint = pcbnew.FOOTPRINT(board)
-    footprint.SetReference(reference)
-    footprint.SetPosition(
-        pcbnew.VECTOR2I(pcbnew.FromMM(position_mm[0]), pcbnew.FromMM(position_mm[1]))
+def _docker_available() -> bool:
+    """Return ``True`` when Docker is installed and has ``kicad/kicad:11.0.0-rc1`` pulled."""
+    if shutil.which("docker") is None:
+        return False
+    probe = subprocess.run(
+        ["docker", "image", "inspect", KICAD_11_IMAGE],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    board.Add(footprint)
-    return footprint
+    return probe.returncode == 0
 
 
-def _add_smd_pad(
-    footprint: pcbnew.FOOTPRINT,
-    pad_number: str,
-    rel_pos_mm: tuple[float, float],
-    size_mm: tuple[float, float] = (1.2, 0.8),
-    net_info: pcbnew.NETINFO_ITEM | None = None,
-    extra_layers: tuple[int, ...] = (),
-    pin_function: str = "",
-    pin_type: str = "",
-    flipped_pad_layers: bool = False,
-) -> pcbnew.PAD:
-    """Add an SMD pad with optional extra non-copper layers and pin metadata."""
-    pad = pcbnew.PAD(footprint)
-    pad.SetNumber(pad_number)
-    pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
-    pad.SetShape(pcbnew.PAD_SHAPE_RECT)
-    pad.SetSize(pcbnew.VECTOR2I(pcbnew.FromMM(size_mm[0]), pcbnew.FromMM(size_mm[1])))
-    pad.SetFPRelativePosition(
-        pcbnew.VECTOR2I(pcbnew.FromMM(rel_pos_mm[0]), pcbnew.FromMM(rel_pos_mm[1]))
-    )
-
-    layer_set = pcbnew.LSET(pad.SMDMask())
-    if flipped_pad_layers:
-        layer_set.FlipStandardLayers()
-    for layer_id in extra_layers:
-        layer_set.AddLayer(layer_id)
-    pad.SetLayerSet(layer_set)
-
-    if net_info is not None:
-        pad.SetNet(net_info)
-    if pin_function:
-        pad.SetPinFunction(pin_function)
-    if pin_type:
-        pad.SetPinType(pin_type)
-
-    footprint.Add(pad)
-    return pad
+def _host_uid_gid() -> str:
+    """Return ``uid:gid`` so files written by Docker remain owned by the current user."""
+    uid = subprocess.check_output(["id", "-u"]).decode("utf-8").strip()
+    gid = subprocess.check_output(["id", "-g"]).decode("utf-8").strip()
+    return f"{uid}:{gid}"
 
 
-def _add_pth_pad(
-    footprint: pcbnew.FOOTPRINT,
-    pad_number: str,
-    rel_pos_mm: tuple[float, float],
-    size_mm: tuple[float, float] = (1.8, 1.8),
-    drill_mm: float = 0.9,
-    net_info: pcbnew.NETINFO_ITEM | None = None,
-) -> pcbnew.PAD:
-    """Add a standard plated through-hole pad."""
-    pad = pcbnew.PAD(footprint)
-    pad.SetNumber(pad_number)
-    pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
-    pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
-    pad.SetSize(pcbnew.VECTOR2I(pcbnew.FromMM(size_mm[0]), pcbnew.FromMM(size_mm[1])))
-    pad.SetDrillSize(pcbnew.VECTOR2I(pcbnew.FromMM(drill_mm), pcbnew.FromMM(drill_mm)))
-    pad.SetFPRelativePosition(
-        pcbnew.VECTOR2I(pcbnew.FromMM(rel_pos_mm[0]), pcbnew.FromMM(rel_pos_mm[1]))
-    )
-    pad.SetLayerSet(pcbnew.LSET(pad.PTHMask()))
-    if net_info is not None:
-        pad.SetNet(net_info)
-    footprint.Add(pad)
-    return pad
+class KiCad11Server:
+    """Context manager running ``kicad-cli api-server`` in ``kicad/kicad:11.0.0-rc1``."""
+
+    def __init__(self, work_dir: Path, pcb_filename: str) -> None:
+        self._work_dir = work_dir
+        self._pcb_filename = pcb_filename
+        self._socket_path = work_dir / "api.sock"
+        self._process: subprocess.Popen[str] | None = None
+        self.kicad: KiCad | None = None
+
+    def __enter__(self) -> KiCad:
+        if self._socket_path.exists():
+            self._socket_path.unlink()
+
+        command = [
+            "docker",
+            "run",
+            "--rm",
+            "-u",
+            _host_uid_gid(),
+            "-e",
+            "HOME=/tmp",
+            "-v",
+            f"{self._work_dir}:/work",
+            KICAD_11_IMAGE,
+            "kicad-cli",
+            "api-server",
+            "--socket",
+            "/work/api.sock",
+            f"/work/{self._pcb_filename}",
+        ]
+        self._process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            if self._process.poll() is not None:
+                stdout, stderr = self._process.communicate()
+                raise RuntimeError(
+                    f"KiCad 11 api-server exited ({self._process.returncode}):\n"
+                    f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+                )
+            if self._socket_path.exists():
+                try:
+                    client = KiCad(socket_path=f"ipc://{self._socket_path}", timeout_ms=5000)
+                    client.ping()
+                    self.kicad = client
+                    return client
+                except Exception:
+                    pass
+            time.sleep(0.15)
+
+        self.__exit__(None, None, None)
+        raise TimeoutError("Timed out waiting for KiCad 11.0.0-rc1 api-server.")
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb) -> None:
+        if self._process is not None and self._process.poll() is None:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait(timeout=3.0)
+        self._process = None
 
 
-def _add_npth_pad(
-    footprint: pcbnew.FOOTPRINT,
-    rel_pos_mm: tuple[float, float],
-    drill_mm: float = 3.2,
-) -> pcbnew.PAD:
-    """Add an unplated mechanical mounting hole pad."""
-    pad = pcbnew.PAD(footprint)
-    pad.SetNumber("")
-    pad.SetAttribute(pcbnew.PAD_ATTRIB_NPTH)
-    pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
-    pad.SetSize(pcbnew.VECTOR2I(pcbnew.FromMM(drill_mm), pcbnew.FromMM(drill_mm)))
-    pad.SetDrillSize(pcbnew.VECTOR2I(pcbnew.FromMM(drill_mm), pcbnew.FromMM(drill_mm)))
-    pad.SetFPRelativePosition(
-        pcbnew.VECTOR2I(pcbnew.FromMM(rel_pos_mm[0]), pcbnew.FromMM(rel_pos_mm[1]))
-    )
-    pad.SetLayerSet(pcbnew.LSET(pad.UnplatedHoleMask()))
-    footprint.Add(pad)
-    return pad
+def _run_kicad11_cli(work_dir: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Execute ``kicad-cli`` inside ``kicad/kicad:11.0.0-rc1`` mounted at ``/work``."""
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "-u",
+        _host_uid_gid(),
+        "-e",
+        "HOME=/tmp",
+        "-v",
+        f"{work_dir}:/work",
+        KICAD_11_IMAGE,
+        "kicad-cli",
+        *args,
+    ]
+    return subprocess.run(command, capture_output=True, text=True, check=False)
 
 
-def _layer_names(layer_set: pcbnew.LSET) -> set[str]:
-    """Return canonical layer names as a Python set for concise assertions."""
-    return set(core.layer_set_to_canonical_names(layer_set))
+def _layer_names(pad) -> set[str]:
+    """Return canonical layer names of ``pad.padstack.layers`` as a set."""
+    return set(core.layers_to_canonical_names(pad.padstack.layers))
 
 
-def _save_and_reload(board: pcbnew.BOARD, pcb_path: Path) -> pcbnew.BOARD:
-    """Save a board to disk and load it back using KiCad's native S-expr IO."""
-    pcbnew.SaveBoard(str(pcb_path), board)
-    return pcbnew.LoadBoard(str(pcb_path))
+def _embedded_file_names(board) -> list[str]:
+    """Return the names of all embedded files currently stored on ``board``."""
+    return [embedded_file.name for embedded_file in board.get_embedded_files().files]
 
 
-def _add_board_outline(board: pcbnew.BOARD, width_mm: float = 40.0, height_mm: float = 40.0) -> None:
-    """Add a simple rectangular Edge.Cuts outline so DRC/Gerber exports have a board area."""
-    outline = pcbnew.PCB_SHAPE(board)
-    outline.SetShape(pcbnew.SHAPE_T_RECT)
-    outline.SetLayer(pcbnew.Edge_Cuts)
-    outline.SetStart(pcbnew.VECTOR2I(0, 0))
-    outline.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(width_mm), pcbnew.FromMM(height_mm)))
-    outline.SetWidth(pcbnew.FromMM(0.1))
-    board.Add(outline)
+def _make_rich_board_sexpr() -> str:
+    """Return a valid 4-layer board containing SMD, back SMD, PTH, custom, PST_CUSTOM, and NPTH."""
+    return """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general
+		(thickness 1.6)
+		(legacy_teardrops no)
+	)
+	(paper "A4")
+	(layers
+		(0 "F.Cu" signal)
+		(4 "In1.Cu" signal)
+		(6 "In2.Cu" signal)
+		(2 "B.Cu" signal)
+		(9 "F.Adhes" user "F.Adhesive")
+		(11 "B.Adhes" user "B.Adhesive")
+		(13 "F.Paste" user)
+		(15 "B.Paste" user)
+		(5 "F.SilkS" user "F.Silkscreen")
+		(7 "B.SilkS" user "B.Silkscreen")
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(17 "Dwgs.User" user "User.Drawings")
+		(19 "Cmts.User" user "User.Comments")
+		(21 "Eco1.User" user "User.Eco1")
+		(23 "Eco2.User" user "User.Eco2")
+		(25 "Edge.Cuts" user)
+		(27 "Margin" user)
+		(31 "F.CrtYd" user "F.Courtyard")
+		(29 "B.CrtYd" user "B.Courtyard")
+		(35 "F.Fab" user)
+		(33 "B.Fab" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0)
+	)
+	(net 0 "")
+	(net 1 "SIG_A")
+	(gr_rect
+		(start 0 0)
+		(end 40 40)
+		(stroke (width 0.1) (type solid))
+		(fill no)
+		(layer "Edge.Cuts")
+		(uuid "00000000-0000-0000-0000-000000000099")
+	)
+	(footprint "Test:FP"
+		(layer "F.Cu")
+		(uuid "11111111-1111-1111-1111-111111111111")
+		(at 15 15)
+		(property "Reference" "U1"
+			(at 0 -4 0)
+			(layer "F.SilkS")
+			(uuid "11111111-1111-1111-1111-111111111112")
+			(effects (font (size 1 1) (thickness 0.15)))
+		)
+		(property "Value" "TEST"
+			(at 0 4 0)
+			(layer "F.Fab")
+			(uuid "11111111-1111-1111-1111-111111111113")
+			(effects (font (size 1 1) (thickness 0.15)))
+		)
+		(pad "1" smd rect
+			(at 0 0)
+			(size 1.6 1.0)
+			(layers "F.Cu" "F.Mask" "F.Paste" "Eco1.User")
+			(net 1 "SIG_A")
+			(pinfunction "IO1")
+			(pintype "bidirectional")
+			(uuid "22222222-2222-2222-2222-222222222201")
+		)
+		(pad "2" smd rect
+			(at 3 0)
+			(size 1.6 1.0)
+			(layers "B.Cu" "B.Mask" "B.Paste")
+			(uuid "22222222-2222-2222-2222-222222222202")
+		)
+		(pad "3" thru_hole circle
+			(at 6 0)
+			(size 1.8 1.8)
+			(drill 0.9)
+			(layers "*.Cu" "*.Mask")
+			(net 1 "SIG_A")
+			(pinfunction "TH1")
+			(pintype "passive")
+			(uuid "22222222-2222-2222-2222-222222222203")
+		)
+		(pad "C1" smd custom
+			(at 9 0)
+			(size 0.8 0.8)
+			(layers "F.Cu" "F.Mask" "F.Paste")
+			(options (clearance outline) (anchor circle))
+			(primitives
+				(gr_line (start 0 0) (end 1.5 0) (width 0.25))
+			)
+			(uuid "22222222-2222-2222-2222-222222222204")
+		)
+		(pad "M1" thru_hole oval
+			(at 12 0)
+			(size 2.2 1.1)
+			(drill oval 1.1 0.7)
+			(layers "*.Cu" "*.Mask")
+			(padstack
+				(mode custom)
+				(layer "F.Cu" (shape oval) (size 2.2 1.1))
+				(layer "B.Cu" (shape rect) (size 1.6 1.6))
+			)
+			(uuid "22222222-2222-2222-2222-222222222205")
+		)
+		(pad "" np_thru_hole circle
+			(at 16 0)
+			(size 3.2 3.2)
+			(drill 3.2)
+			(layers)
+			(uuid "22222222-2222-2222-2222-222222222206")
+		)
+	)
+)
+"""
 
 
-def test_parse_pad_number_spec_cases() -> None:
-    """Verify single, list, range, alphanumeric, literal hyphenated, and empty specs."""
+def test_plugin_manifest_icons_no_swig_and_symlink() -> None:
+    """Validate plugin.json, zero SWIG/wx imports, icons, entrypoints, and KiCad symlink."""
+    plugin_dir = PROJECT_ROOT / "disable_pad"
+    report = validate_plugin(plugin_dir)
+    assert report.ok, f"Manifest validation errors: {report.errors}"
+    assert not report.warnings, f"Manifest validation warnings: {report.warnings}"
+
+    # Confirm zero legacy pcbnew or wx imports anywhere inside the plugin package.
+    forbidden_modules = {"pcbnew", "wx"}
+    for py_file in sorted(plugin_dir.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_modules, (
+                        f"Forbidden import {alias.name} in {py_file}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden_modules, (
+                    f"Forbidden import from {node.module} in {py_file}"
+                )
+
+    # Confirm all 4 PNG icons are valid 24x24 RGBA images.
+    manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+    for action in manifest["actions"]:
+        for key in ("icons-light", "icons-dark"):
+            for rel_icon in action[key]:
+                icon_path = plugin_dir / rel_icon
+                assert icon_path.is_file(), f"Missing icon: {icon_path}"
+                with Image.open(icon_path) as image:
+                    assert image.size == (24, 24)
+                    assert image.mode == "RGBA"
+
+    # Confirm entrypoints parse and compile cleanly.
+    for entry_name in ("disable_pad_action.py", "enable_pad_action.py"):
+        entry_path = plugin_dir / entry_name
+        assert entry_path.is_file()
+        compile(entry_path.read_text(encoding="utf-8"), str(entry_path), "exec")
+
+    # Check host KiCad 10 IPC plugins symlink when installed on this machine.
+    if HOST_IPC_SYMLINK_PATH.exists() or HOST_IPC_SYMLINK_PATH.is_symlink():
+        assert HOST_IPC_SYMLINK_PATH.is_symlink()
+        assert HOST_IPC_SYMLINK_PATH.resolve() == plugin_dir.resolve()
+        assert (HOST_IPC_SYMLINK_PATH / "plugin.json").is_file()
+
+
+def test_parse_pad_number_spec_and_sorting() -> None:
+    """Verify pad-number list/range parsing, literal hyphen names, and natural sorting."""
     assert core.parse_pad_number_spec("") == []
     assert core.parse_pad_number_spec("   , ;  ") == []
     assert core.parse_pad_number_spec("1") == ["1"]
@@ -168,330 +338,451 @@ def test_parse_pad_number_spec_cases() -> None:
     assert core.parse_pad_number_spec("1-4") == ["1", "2", "3", "4"]
     assert core.parse_pad_number_spec("1, 3-5, 8, 4") == ["1", "3", "4", "5", "8"]
     assert core.parse_pad_number_spec("A1, A2  GND") == ["A1", "A2", "GND"]
-    # Literal hyphenated pad name should be preserved instead of expanded when known.
     assert core.parse_pad_number_spec("1-4, 2", known_pad_numbers={"1-4", "2"}) == ["1-4", "2"]
-    # Reversed numeric ranges stay literal rather than silently dropping input.
     assert core.parse_pad_number_spec("5-2") == ["5-2"]
-    # Overly large ranges are not expanded.
     assert core.parse_pad_number_spec("1-5000") == ["1-5000"]
 
-
-def test_layer_name_canonical_round_trip() -> None:
-    """Ensure every KiCad layer ID round-trips cleanly via LSET.Name / NameToLayer."""
-    all_layer_set = pcbnew.LSET.AllLayersMask()
-    names = core.layer_set_to_canonical_names(all_layer_set)
-    restored = core.canonical_names_to_layer_set(names)
-    assert list(all_layer_set.Seq()) == list(restored.Seq())
-
-    # Fallback hex string should restore layers when names are empty.
-    sample_set = pcbnew.LSET(pcbnew.PAD.SMDMask())
-    sample_set.AddLayer(pcbnew.Eco1_User)
-    restored_from_hex = core.canonical_names_to_layer_set([], fallback_hex=sample_set.FmtHex())
-    assert _layer_names(restored_from_hex) == _layer_names(sample_set)
+    labels = ["U10", "U2", "U1", "A10", "A2", "A1"]
+    assert sorted(labels, key=core.natural_sort_key) == ["A1", "A2", "A10", "U1", "U2", "U10"]
 
 
-def test_disable_enable_smd_pth_custom_and_npth(tmp_path: Path) -> None:
-    """Verify disabling/enabling SMD, flipped SMD, PTH, custom-shape, custom-padstack, and NPTH."""
-    board, net_sig = _make_board_with_net("SIG_A")
-    # Verify unrelated user board properties are preserved intact.
-    user_props = board.GetProperties()
-    user_props["user.note"] = "keep-me"
-    board.SetProperties(user_props)
-
-    footprint = _make_footprint(board, "U1", (15.0, 15.0))
-
-    # 1. Standard SMD pad with an extra Eco1.User layer that must remain intact.
-    pad_smd = _add_smd_pad(
-        footprint,
-        "1",
-        (0.0, 0.0),
-        net_info=net_sig,
-        extra_layers=(pcbnew.Eco1_User,),
-        pin_function="IO1",
-        pin_type="bidirectional",
-    )
-    # 2. Flipped SMD pad on B.Cu.
-    pad_back = _add_smd_pad(footprint, "2", (3.0, 0.0), flipped_pad_layers=True)
-    # 3. Standard PTH pad with drill hole.
-    pad_pth = _add_pth_pad(footprint, "3", (6.0, 0.0), drill_mm=0.9, net_info=net_sig)
-    # 4. Custom-shape SMD pad with a graphic primitive.
-    pad_custom = _add_smd_pad(footprint, "C1", (9.0, 0.0))
-    pad_custom.SetShape(pcbnew.PAD_SHAPE_CUSTOM)
-    custom_seg = pcbnew.PCB_SHAPE()
-    custom_seg.SetShape(pcbnew.SHAPE_T_SEGMENT)
-    custom_seg.SetStart(pcbnew.VECTOR2I(0, 0))
-    custom_seg.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(1.5), 0))
-    custom_seg.SetWidth(pcbnew.FromMM(0.25))
-    pad_custom.AddPrimitiveShape(pcbnew.F_Cu, custom_seg)
-    # 5. PTH pad with MODE_CUSTOM padstack (different F.Cu vs B.Cu shapes/sizes).
-    pad_stack = _add_pth_pad(footprint, "M1", (12.0, 0.0), drill_mm=0.8)
-    padstack = pad_stack.Padstack()
-    padstack.SetMode(pcbnew.PADSTACK.MODE_CUSTOM)
-    padstack.SetShape(pcbnew.PAD_SHAPE_OVAL, pcbnew.F_Cu)
-    padstack.SetSize(pcbnew.VECTOR2I(pcbnew.FromMM(2.2), pcbnew.FromMM(1.1)), pcbnew.F_Cu)
-    padstack.SetShape(pcbnew.PAD_SHAPE_RECT, pcbnew.B_Cu)
-    padstack.SetSize(pcbnew.VECTOR2I(pcbnew.FromMM(1.6), pcbnew.FromMM(1.6)), pcbnew.B_Cu)
-    # 6. Mechanical NPTH mounting hole (must be skipped cleanly).
-    pad_npth = _add_npth_pad(footprint, (16.0, 0.0), drill_mm=3.2)
-
-    orig_pth_layers = _layer_names(pad_pth.GetLayerSet())
-    orig_stack_layers = _layer_names(pad_stack.GetLayerSet())
-    pth_uuid = str(pad_pth.m_Uuid.AsString())
-
-    summary = core.disable_pads(
-        board,
-        [pad_smd, pad_back, pad_pth, pad_custom, pad_stack, pad_npth],
-    )
-    assert summary.changed_count == 5
-    assert summary.skipped_count == 1
-    assert "NPTH" in summary.skipped_pads[0]
-
-    # Copper, paste, and mask layers are gone; Eco1.User on pad 1 remains.
-    # Disabled PTH pads temporarily switch to PAD_ATTRIB_NPTH so KiCad 10 keeps
-    # their layers empty across LoadBoard and Gerber export.
-    assert _layer_names(pad_smd.GetLayerSet()) == {"Eco1.User"}
-    assert _layer_names(pad_back.GetLayerSet()) == set()
-    assert _layer_names(pad_pth.GetLayerSet()) == set()
-    assert pad_pth.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
-    assert pad_pth.HasHole() is True
-    assert pad_pth.GetDrillSize() == pcbnew.VECTOR2I(pcbnew.FromMM(0.9), pcbnew.FromMM(0.9))
-    assert _layer_names(pad_custom.GetLayerSet()) == set()
-    assert _layer_names(pad_stack.GetLayerSet()) == set()
-    assert pad_stack.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
-
-    # Disabling an already-disabled SMD or PTH pad is a safe no-op and must not
-    # overwrite saved metadata or misreport the disabled PTH pad as a mounting hole.
-    saved_before = core.load_state_records(board)
-    repeat_summary = core.disable_pads(board, [pad_smd, pad_pth])
-    assert repeat_summary.changed_count == 0
-    assert repeat_summary.skipped_count == 2
-    assert all("already disabled" in msg for msg in repeat_summary.skipped_pads)
-    assert core.load_state_records(board)[str(pad_smd.m_Uuid.AsString())].original_layers == (
-        saved_before[str(pad_smd.m_Uuid.AsString())].original_layers
-    )
-
-    # Full disk save + reload round-trip.
-    pcb_path = tmp_path / "roundtrip.kicad_pcb"
-    reloaded = _save_and_reload(board, pcb_path)
-    reloaded_fp = list(reloaded.GetFootprints())[0]
-
-    # Confirm KiCad 10 actually stripped pad numbers from empty-layer pads upon reload,
-    # and kept the disabled PTH pad as PAD_ATTRIB_NPTH with empty layers.
-    assert all(str(pad.GetNumber()) == "" for pad in reloaded_fp.Pads())
-    reloaded_pth = next(
-        pad for pad in reloaded_fp.Pads() if str(pad.m_Uuid.AsString()) == pth_uuid
-    )
-    assert reloaded_pth.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
-    assert _layer_names(reloaded_pth.GetLayerSet()) == set()
-
-    # Confirm plugin still resolves every disabled pad with original numbers and metadata.
-    resolved, _, _ = core.reconcile_disabled_pads(reloaded)
-    assert [entry.pad_number for entry in resolved] == ["1", "2", "3", "C1", "M1"]
-
-    # Exercise direct-selection fast path on the visible disabled PTH hole first.
-    reloaded_pth.SetSelected()
-    selected_pads, _ = core.get_selected_pads_and_footprints(reloaded)
-    assert [str(pad.m_Uuid.AsString()) for pad in selected_pads] == [pth_uuid]
-    pth_enable_summary = core.enable_pads(reloaded, selected_pads, allow_untracked=True)
-    assert pth_enable_summary.changed_count == 1
-    assert not pth_enable_summary.warnings
-
-    # Re-enable remaining disabled pads by pad number spec.
-    enable_summary = core.enable_pads_by_number(reloaded, "1-2, C1, M1", footprint_refs=["U1"])
-    assert enable_summary.changed_count == 4
-    assert not enable_summary.warnings
-
-    # Verify restored attributes, layers, pad numbers, net, pin metadata, primitives, and padstack.
-    pads_by_num = {str(pad.GetNumber()): pad for pad in reloaded_fp.Pads()}
-    assert _layer_names(pads_by_num["1"].GetLayerSet()) == {"F.Cu", "F.Mask", "F.Paste", "Eco1.User"}
-    assert str(pads_by_num["1"].GetNetname()) == "SIG_A"
-    assert str(pads_by_num["1"].GetPinFunction()) == "IO1"
-    assert str(pads_by_num["1"].GetPinType()) == "bidirectional"
-    assert _layer_names(pads_by_num["2"].GetLayerSet()) == {"B.Cu", "B.Mask", "B.Paste"}
-    assert pads_by_num["3"].GetAttribute() == pcbnew.PAD_ATTRIB_PTH
-    assert _layer_names(pads_by_num["3"].GetLayerSet()) == orig_pth_layers
-    assert pads_by_num["3"].GetDrillSize() == pcbnew.VECTOR2I(pcbnew.FromMM(0.9), pcbnew.FromMM(0.9))
-    assert str(pads_by_num["3"].GetNetname()) == "SIG_A"
-    assert pads_by_num["C1"].GetShape() == pcbnew.PAD_SHAPE_CUSTOM
-    assert _layer_names(pads_by_num["C1"].GetLayerSet()) == {"F.Cu", "F.Mask", "F.Paste"}
-    restored_stack_pad = pads_by_num["M1"]
-    assert restored_stack_pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH
-    assert _layer_names(restored_stack_pad.GetLayerSet()) == orig_stack_layers
-    assert restored_stack_pad.Padstack().Mode() == pcbnew.PADSTACK.MODE_CUSTOM
-    assert restored_stack_pad.Padstack().Shape(pcbnew.F_Cu) == pcbnew.PAD_SHAPE_OVAL
-    assert restored_stack_pad.Padstack().Shape(pcbnew.B_Cu) == pcbnew.PAD_SHAPE_RECT
-
-    # Confirm custom segment primitive survived disabled save/reload.
-    sf = pcbnew.STRING_FORMATTER()
-    io = pcbnew.PCB_IO_KICAD_SEXPR()
-    io.FormatBoardToFormatter(sf, reloaded)
-    assert "(primitives" in sf.GetString() and "(gr_line" in sf.GetString()
-
-    # Property key removed once the final disabled pad is restored; user property preserved.
-    final_props = {str(k): str(v) for k, v in reloaded.GetProperties().items()}
-    assert core.STATE_PROPERTY_KEY not in final_props
-    assert final_props["user.note"] == "keep-me"
-
-
-def test_duplicate_pad_numbers_independent_and_together(tmp_path: Path) -> None:
-    """Verify duplicate pad numbers on one footprint are keyed safely by UUID."""
-    board, net_gnd = _make_board_with_net("GND")
-    footprint = _make_footprint(board, "J1", (20.0, 20.0))
-    pad_gnd_a = _add_smd_pad(footprint, "GND", (0.0, 0.0), net_info=net_gnd)
-    pad_gnd_b = _add_smd_pad(footprint, "GND", (5.0, 0.0), net_info=net_gnd)
-    uuid_a = str(pad_gnd_a.m_Uuid.AsString())
-    uuid_b = str(pad_gnd_b.m_Uuid.AsString())
-
-    core.disable_pads(board, [pad_gnd_a, pad_gnd_b])
-    reloaded = _save_and_reload(board, tmp_path / "dup_gnd.kicad_pcb")
-
-    # Restore only the first GND pad individually by live reference.
-    resolved, _, _ = core.reconcile_disabled_pads(reloaded)
-    assert len(resolved) == 2
-    first_entry = next(item for item in resolved if str(item.pad.m_Uuid.AsString()) == uuid_a)
-    core.enable_pads(reloaded, [first_entry.pad])
-
-    remaining, _, _ = core.reconcile_disabled_pads(reloaded)
-    assert len(remaining) == 1
-    assert str(remaining[0].pad.m_Uuid.AsString()) == uuid_b
-
-    # Now restore the second GND pad by pad number.
-    summary = core.enable_pads_by_number(reloaded, "GND", footprint_refs=["J1"])
-    assert summary.changed_count == 1
-    assert core.STATE_PROPERTY_KEY not in {str(k) for k in reloaded.GetProperties()}
-
-
-def test_footprint_flipped_while_pad_disabled(tmp_path: Path) -> None:
-    """Verify restoring a pad after flipping its footprint mirrors front/back layers."""
-    board, _ = _make_board_with_net("SIG")
-    footprint = _make_footprint(board, "R1", (12.0, 12.0))
-    pad = _add_smd_pad(footprint, "1", (0.0, 0.0))
-
-    assert _layer_names(pad.GetLayerSet()) == {"F.Cu", "F.Mask", "F.Paste"}
-    core.disable_pads(board, [pad])
-
-    # Flip the footprint to the bottom side while pad 1 is disabled.
-    footprint.Flip(footprint.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
-    assert footprint.IsFlipped() is True
-
-    reloaded = _save_and_reload(board, tmp_path / "flipped.kicad_pcb")
-    resolved, _, _ = core.reconcile_disabled_pads(reloaded)
-    assert len(resolved) == 1
-    assert resolved[0].footprint_was_flipped is True
-
-    summary = core.enable_pads_by_number(reloaded, "1", footprint_refs=["R1"])
-    assert summary.changed_count == 1
-    reloaded_pad = list(list(reloaded.GetFootprints())[0].Pads())[0]
-    assert str(reloaded_pad.GetNumber()) == "1"
-    assert _layer_names(reloaded_pad.GetLayerSet()) == {"B.Cu", "B.Mask", "B.Paste"}
-
-
-def test_reconciliation_prunes_stale_and_untracked_recovery() -> None:
-    """Verify stale records are pruned, re-annotation updates refs, and untracked pads recover."""
-    board, _ = _make_board_with_net("NET1")
-    fp_keep = _make_footprint(board, "U1", (10.0, 10.0))
-    fp_delete = _make_footprint(board, "U2", (20.0, 10.0))
-    pad_keep = _add_smd_pad(fp_keep, "1", (0.0, 0.0))
-    pad_manual_restore = _add_smd_pad(fp_keep, "2", (2.0, 0.0))
-    pad_deleted = _add_smd_pad(fp_delete, "1", (0.0, 0.0))
-    pad_untracked = _add_smd_pad(fp_keep, "9", (4.0, 0.0))
-    _add_npth_pad(fp_keep, (8.0, 0.0))
-
-    core.disable_pads(board, [pad_keep, pad_manual_restore, pad_deleted])
-    # Re-annotate U1 -> U12, manually restore pad 2, and remove U2.
-    fp_keep.SetReference("U12")
-    pad_manual_restore.SetLayerSet(pcbnew.LSET(pad_manual_restore.SMDMask()))
-    board.Remove(fp_delete)
-    # Strip pad 9 manually without plugin metadata.
-    pad_untracked.SetLayerSet(pcbnew.LSET())
-
-    resolved, active_records, did_change = core.reconcile_disabled_pads(board, persist_cleanup=True)
-    assert did_change is True
-    assert len(resolved) == 1
-    assert resolved[0].footprint_ref == "U12"
-    assert resolved[0].pad_number == "1"
-    assert set(active_records.keys()) == {str(pad_keep.m_Uuid.AsString())}
-
-    # Untracked discovery finds pad 9 and ignores the NPTH mounting hole.
-    untracked = core.find_untracked_disabled_pads(board, set(active_records.keys()))
-    assert [str(entry.pad.m_Uuid.AsString()) for entry in untracked] == [
-        str(pad_untracked.m_Uuid.AsString())
+def test_layer_helpers_and_relative_position_rotation() -> None:
+    """Verify canonical layer round-tripping, front/back flip, and local coordinate invariance."""
+    sample = [
+        BoardLayer.BL_F_Cu,
+        BoardLayer.BL_F_Mask,
+        BoardLayer.BL_F_Paste,
+        BoardLayer.BL_In1_Cu,
+        BoardLayer.BL_Eco1_User,
+    ]
+    names = core.layers_to_canonical_names(sample)
+    assert core.canonical_names_to_layers(names) == sample
+    assert core.flip_standard_layers(sample) == [
+        BoardLayer.BL_B_Cu,
+        BoardLayer.BL_B_Mask,
+        BoardLayer.BL_B_Paste,
+        BoardLayer.BL_In1_Cu,
+        BoardLayer.BL_Eco1_User,
     ]
 
-    summary = core.enable_pads(board, [untracked[0].pad], allow_untracked=True)
-    assert summary.changed_count == 1
-    assert _layer_names(pad_untracked.GetLayerSet()) == {"F.Cu", "F.Mask", "F.Paste"}
+    # Build a synthetic footprint rotated 45 degrees and verify pad local coordinates match.
+    fp = FootprintInstance()
+    fp.position = Vector2.from_xy_mm(20.0, 30.0)
+    fp.orientation = Angle.from_degrees(0.0)
+    from kipy.board_types import Pad
+
+    pad = Pad()
+    pad.position = Vector2.from_xy_mm(23.0, 28.0)  # local (3 mm, -2 mm)
+    base_rel = core.compute_fp_relative_pos_nm(pad, fp)
+    assert base_rel == (3_000_000, -2_000_000)
+
+    # Rotate 45 degrees around footprint origin using KiCad's screen-coordinate convention.
+    angle_rad = math.radians(45.0)
+    cos_a, sin_a = math.cos(angle_rad), math.sin(angle_rad)
+    dx, dy = 3_000_000, -2_000_000
+    fp.orientation = Angle.from_degrees(45.0)
+    pad.position = Vector2.from_xy(
+        20_000_000 + round(dx * cos_a + dy * sin_a),
+        30_000_000 + round(-dx * sin_a + dy * cos_a),
+    )
+    rotated_rel = core.compute_fp_relative_pos_nm(pad, fp)
+    assert abs(rotated_rel[0] - base_rel[0]) <= 10
+    assert abs(rotated_rel[1] - base_rel[1]) <= 10
 
 
-def test_rekey_fallback_after_pad_uuid_change() -> None:
-    """Verify conservative fallback re-keys a record if a pad UUID changed on the same footprint."""
-    board, _ = _make_board_with_net("SIG")
-    footprint = _make_footprint(board, "U5", (5.0, 5.0))
-    pad = _add_smd_pad(footprint, "4", (1.25, -0.5))
-    old_uuid = str(pad.m_Uuid.AsString())
+@pytest.mark.skipif(not _docker_available(), reason=f"{KICAD_11_IMAGE} Docker image not available")
+def test_kicad11_disable_enable_all_pad_types_and_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full disable/save/reload/enable cycle against real KiCad 11.0.0-rc1."""
+    pcb_path = tmp_path / "rich.kicad_pcb"
+    pcb_path.write_text(_make_rich_board_sexpr(), encoding="utf-8")
 
-    core.disable_pads(board, [pad])
-    # Simulate a footprint update replacing the pad's UUID while keeping position/layers empty.
-    pad.ResetUuid()
-    new_uuid = str(pad.m_Uuid.AsString())
-    assert new_uuid != old_uuid
+    with KiCad11Server(tmp_path, "rich.kicad_pcb") as kicad:
+        version = kicad.get_version()
+        assert version.major == 11
+        board = kicad.get_board()
 
-    resolved, active_records, did_change = core.reconcile_disabled_pads(board, persist_cleanup=True)
-    assert did_change is True
-    assert len(resolved) == 1
-    assert list(active_records.keys()) == [new_uuid]
-    assert resolved[0].pad_number == "4"
+        # Attach an unrelated user embedded file to verify plugin leaves it intact.
+        user_file = EmbeddedFile.from_bytes(
+            b"preserve-me-123",
+            name="user_note.txt",
+            type=EmbeddedFileType.EFT_OTHER,
+        )
+        board.set_embedded_files([user_file])
 
+        pads_by_num = {pad.number: pad for pad in board.get_pads()}
+        orig_pth_layers = _layer_names(pads_by_num["3"])
+        orig_stack_layers = _layer_names(pads_by_num["M1"])
+        pth_uuid = "22222222-2222-2222-2222-222222222203"
+        smd1_uuid = "22222222-2222-2222-2222-222222222201"
 
-def test_kicad_cli_gerbers_and_drc(tmp_path: Path) -> None:
-    """Confirm disabled SMD/PTH pads vanish from all Cu/Mask/Paste Gerbers and DRC runs cleanly."""
-    board, net_vcc = _make_board_with_net("VCC")
-    _add_board_outline(board, 30.0, 30.0)
-    footprint = _make_footprint(board, "U1", (15.0, 15.0))
-    pad_smd = _add_smd_pad(footprint, "1", (0.0, 0.0), size_mm=(2.0, 1.0), net_info=net_vcc)
-    pad_pth = _add_pth_pad(footprint, "2", (5.0, 0.0), size_mm=(2.0, 2.0), drill_mm=0.9, net_info=net_vcc)
-
-    disabled_pcb = tmp_path / "board_disabled.kicad_pcb"
-    enabled_pcb = tmp_path / "board_enabled.kicad_pcb"
-    disabled_gerbers = tmp_path / "gerbers_disabled"
-    enabled_gerbers = tmp_path / "gerbers_enabled"
-    disabled_gerbers.mkdir()
-    enabled_gerbers.mkdir()
-
-    # Save board with both SMD and PTH pads disabled.
-    disable_summary = core.disable_pads(board, [pad_smd, pad_pth])
-    assert disable_summary.changed_count == 2
-    pcbnew.SaveBoard(str(disabled_pcb), board)
-
-    # Reload, re-enable both pads, and save enabled board.
-    reloaded = pcbnew.LoadBoard(str(disabled_pcb))
-    enable_summary = core.enable_pads_by_number(reloaded, "1-2", footprint_refs=["U1"])
-    assert enable_summary.changed_count == 2
-    pcbnew.SaveBoard(str(enabled_pcb), reloaded)
-
-    for pcb_file, out_dir in (
-        (disabled_pcb, disabled_gerbers),
-        (enabled_pcb, enabled_gerbers),
-    ):
-        gerber_result = subprocess.run(
+        summary = core.disable_pads(
+            board,
             [
-                "kicad-cli",
+                pads_by_num["1"],
+                pads_by_num["2"],
+                pads_by_num["3"],
+                pads_by_num["C1"],
+                pads_by_num["M1"],
+                pads_by_num[""],
+            ],
+        )
+        assert summary.changed_count == 5
+        assert summary.skipped_count == 1
+        assert "NPTH" in summary.skipped_pads[0]
+
+        # Re-disabling already-disabled SMD and PTH pads must be safe no-ops.
+        fresh_by_id = {pad.id.value: pad for pad in board.get_pads()}
+        repeat_summary = core.disable_pads(
+            board,
+            [fresh_by_id[smd1_uuid], fresh_by_id[pth_uuid]],
+        )
+        assert repeat_summary.changed_count == 0
+        assert repeat_summary.skipped_count == 2
+        assert all("already disabled" in entry for entry in repeat_summary.skipped_pads)
+
+        assert core.STATE_EMBEDDED_FILENAME in _embedded_file_names(board)
+        assert "user_note.txt" in _embedded_file_names(board)
+        board.save()
+
+    # Restart a brand-new KiCad 11.0.0-rc1 api-server on the saved file.
+    with KiCad11Server(tmp_path, "rich.kicad_pcb") as kicad_reloaded:
+        board2 = kicad_reloaded.get_board()
+        reloaded_by_id = {pad.id.value: pad for pad in board2.get_pads()}
+
+        # KiCad 11 strips pad numbers to "" on reload for empty-layer pads.
+        assert all(pad.number == "" for pad in reloaded_by_id.values())
+        assert _layer_names(reloaded_by_id[smd1_uuid]) == {"Eco1.User"}
+        assert _layer_names(reloaded_by_id[pth_uuid]) == set()
+        assert reloaded_by_id[pth_uuid].pad_type == PadType.PT_NPTH
+        assert reloaded_by_id["22222222-2222-2222-2222-222222222205"].pad_type == PadType.PT_NPTH
+
+        resolved, _, _ = core.reconcile_disabled_pads(board2)
+        assert [entry.pad_number for entry in resolved] == ["1", "2", "3", "C1", "M1"]
+
+        # Exercise direct-selection fast path on the visible disabled PTH hole.
+        # Headless api-server does not implement GUI selection mutations, so stub
+        # get_selection() to return the reloaded disabled PTH pad.
+        monkeypatch.setattr(board2, "get_selection", lambda: [reloaded_by_id[pth_uuid]])
+        selected_pads, _ = core.get_selected_pads_and_footprints(board2)
+        assert [pad.id.value for pad in selected_pads] == [pth_uuid]
+        pth_enable = core.enable_pads(board2, selected_pads, allow_untracked=True)
+        assert pth_enable.changed_count == 1
+        assert not pth_enable.warnings
+
+        # Restore remaining pads using pad-number ranges and names.
+        rest_enable = core.enable_pads_by_number(board2, "1-2, C1, M1", footprint_refs=["U1"])
+        assert rest_enable.changed_count == 4
+        assert not rest_enable.warnings
+
+        restored_by_num = {pad.number: pad for pad in board2.get_pads()}
+        assert _layer_names(restored_by_num["1"]) == {"F.Cu", "F.Mask", "F.Paste", "Eco1.User"}
+        assert restored_by_num["1"].net.name == "SIG_A"
+        assert restored_by_num["1"].symbol_pin.name == "IO1"
+        assert restored_by_num["1"].symbol_pin.type == base_types_pb2.ElectricalPinType.EPT_BIDIRECTIONAL
+        assert _layer_names(restored_by_num["2"]) == {"B.Cu", "B.Mask", "B.Paste"}
+        assert restored_by_num["3"].pad_type == PadType.PT_PTH
+        assert _layer_names(restored_by_num["3"]) == orig_pth_layers
+        assert restored_by_num["3"].net.name == "SIG_A"
+        assert restored_by_num["3"].symbol_pin.name == "TH1"
+        assert restored_by_num["3"].padstack.drill.diameter.x == 900_000
+        assert _layer_names(restored_by_num["C1"]) == {"F.Cu", "F.Mask", "F.Paste"}
+        stack_pad = restored_by_num["M1"]
+        assert stack_pad.pad_type == PadType.PT_PTH
+        assert _layer_names(stack_pad) == orig_stack_layers
+        assert stack_pad.padstack.type == PadStackType.PST_CUSTOM
+        stack_shapes = {
+            canonical_name(cl.layer): (cl.shape, cl.size.x, cl.size.y)
+            for cl in stack_pad.padstack.copper_layers
+        }
+        assert stack_shapes["F.Cu"] == (3, 2_200_000, 1_100_000)
+        assert stack_shapes["B.Cu"] == (2, 1_600_000, 1_600_000)
+
+        # Plugin embedded state file removed cleanly; unrelated user file preserved.
+        final_names = _embedded_file_names(board2)
+        assert core.STATE_EMBEDDED_FILENAME not in final_names
+        assert final_names == ["user_note.txt"]
+
+        board2.save()
+
+    saved_sexpr = pcb_path.read_text(encoding="utf-8")
+    assert "(primitives" in saved_sexpr and "(gr_line" in saved_sexpr
+    assert core.STATE_EMBEDDED_FILENAME not in saved_sexpr
+
+
+@pytest.mark.skipif(not _docker_available(), reason=f"{KICAD_11_IMAGE} Docker image not available")
+def test_kicad11_duplicate_pads_and_footprint_flip(tmp_path: Path) -> None:
+    """Verify duplicate GND pads and flipping a footprint while a pad is disabled."""
+    board_sexpr = """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(13 "F.Paste" user)
+		(15 "B.Paste" user)
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(25 "Edge.Cuts" user)
+	)
+	(net 0 "")
+	(net 1 "GND")
+	(footprint "Test:J1"
+		(layer "F.Cu")
+		(uuid "aaaa1111-1111-1111-1111-111111111111")
+		(at 10 10)
+		(property "Reference" "J1"
+			(at 0 -3 0)
+			(layer "F.SilkS")
+			(uuid "aaaa1111-1111-1111-1111-111111111112")
+			(effects (font (size 1 1)))
+		)
+		(pad "GND" smd rect (at 0 0) (size 1.5 1.0) (layers "F.Cu" "F.Mask" "F.Paste") (net 1 "GND") (uuid "bbbb1111-1111-1111-1111-111111111101"))
+		(pad "GND" smd rect (at 4 0) (size 1.5 1.0) (layers "F.Cu" "F.Mask" "F.Paste") (net 1 "GND") (uuid "bbbb1111-1111-1111-1111-111111111102"))
+	)
+	(footprint "Test:R1"
+		(layer "F.Cu")
+		(uuid "cccc1111-1111-1111-1111-111111111111")
+		(at 25 10)
+		(property "Reference" "R1"
+			(at 0 -3 0)
+			(layer "F.SilkS")
+			(uuid "cccc1111-1111-1111-1111-111111111112")
+			(effects (font (size 1 1)))
+		)
+		(pad "1" smd rect (at 0 0) (size 1.2 0.8) (layers "F.Cu" "F.Mask" "F.Paste") (uuid "dddd1111-1111-1111-1111-111111111101"))
+	)
+)
+"""
+    (tmp_path / "dup_flip.kicad_pcb").write_text(board_sexpr, encoding="utf-8")
+
+    with KiCad11Server(tmp_path, "dup_flip.kicad_pcb") as kicad:
+        board = kicad.get_board()
+        by_id = {pad.id.value: pad for pad in board.get_pads()}
+        gnd_a = "bbbb1111-1111-1111-1111-111111111101"
+        gnd_b = "bbbb1111-1111-1111-1111-111111111102"
+        r1_p1 = "dddd1111-1111-1111-1111-111111111101"
+
+        summary = core.disable_pads(board, [by_id[gnd_a], by_id[gnd_b], by_id[r1_p1]])
+        assert summary.changed_count == 3
+
+        # Flip R1 to the back side while pad 1 is disabled.
+        fp_r1 = next(fp for fp in board.get_footprints() if fp.reference_field.text.value == "R1")
+        board.flip_items([fp_r1])
+        board.save()
+
+    with KiCad11Server(tmp_path, "dup_flip.kicad_pcb") as kicad2:
+        board2 = kicad2.get_board()
+        resolved, _, _ = core.reconcile_disabled_pads(board2)
+        assert len(resolved) == 3
+        r1_entry = next(item for item in resolved if item.footprint_ref == "R1")
+        assert r1_entry.footprint_was_flipped is True
+
+        # Restore GND pad A independently by live reference.
+        gnd_a_entry = next(item for item in resolved if item.pad.id.value == gnd_a)
+        assert core.enable_pads(board2, [gnd_a_entry.pad]).changed_count == 1
+        remaining, _, _ = core.reconcile_disabled_pads(board2)
+        assert {item.pad.id.value for item in remaining} == {gnd_b, r1_p1}
+
+        # Restore GND pad B by name, then R1 pad 1 (must land on B.Cu/B.Mask/B.Paste).
+        assert core.enable_pads_by_number(board2, "GND", footprint_refs=["J1"]).changed_count == 1
+        assert core.enable_pads_by_number(board2, "1", footprint_refs=["R1"]).changed_count == 1
+
+        by_id_after = {pad.id.value: pad for pad in board2.get_pads()}
+        assert by_id_after[r1_p1].number == "1"
+        assert _layer_names(by_id_after[r1_p1]) == {"B.Cu", "B.Mask", "B.Paste"}
+        assert by_id_after[gnd_b].number == "GND"
+        assert by_id_after[gnd_b].net.name == "GND"
+        assert core.STATE_EMBEDDED_FILENAME not in _embedded_file_names(board2)
+
+
+@pytest.mark.skipif(not _docker_available(), reason=f"{KICAD_11_IMAGE} Docker image not available")
+def test_kicad11_reconciliation_untracked_and_legacy_swig_migration(tmp_path: Path) -> None:
+    """Verify stale pruning, re-annotation, untracked recovery, and legacy SWIG property load."""
+    legacy_payload = {
+        "schema_version": 1,
+        "pads": {
+            "22222222-2222-2222-2222-222222222201": {
+                "pad_uuid": "22222222-2222-2222-2222-222222222201",
+                "footprint_uuid": "11111111-1111-1111-1111-111111111111",
+                "footprint_ref": "U1",
+                "pad_number": "1",
+                "footprint_flipped": False,
+                "fp_rel_pos_nm": [0, 0],
+                "pad_attribute": 1,
+                "original_layers": ["F.Cu", "F.Mask", "F.Paste"],
+                "removed_layers": ["F.Cu", "F.Mask", "F.Paste"],
+                "net_name": "SIG_A",
+                "pin_function": "IO1",
+                "pin_type": "bidirectional",
+            },
+            "99999999-9999-9999-9999-999999999999": {
+                "pad_uuid": "99999999-9999-9999-9999-999999999999",
+                "footprint_uuid": "88888888-8888-8888-8888-888888888888",
+                "footprint_ref": "U_DELETED",
+                "pad_number": "1",
+                "footprint_flipped": False,
+                "fp_rel_pos_nm": [0, 0],
+                "pad_attribute": 1,
+                "original_layers": ["F.Cu", "F.Mask", "F.Paste"],
+                "removed_layers": ["F.Cu", "F.Mask", "F.Paste"],
+                "net_name": "",
+                "pin_function": "",
+                "pin_type": "",
+            },
+        },
+    }
+    escaped_json = json.dumps(legacy_payload, separators=(",", ":")).replace("\\", "\\\\").replace('"', '\\"')
+    legacy_sexpr = f"""(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(13 "F.Paste" user)
+		(15 "B.Paste" user)
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(25 "Edge.Cuts" user)
+	)
+	(property "disable_pad.disabled_pads.v1" "{escaped_json}")
+	(net 0 "")
+	(net 1 "SIG_A")
+	(footprint "Test:FP"
+		(layer "F.Cu")
+		(uuid "11111111-1111-1111-1111-111111111111")
+		(at 10 10)
+		(property "Reference" "U12"
+			(at 0 -3 0)
+			(layer "F.SilkS")
+			(uuid "11111111-1111-1111-1111-111111111112")
+			(effects (font (size 1 1)))
+		)
+		(pad "" smd rect (at 0 0) (size 1.2 0.8) (layers) (uuid "22222222-2222-2222-2222-222222222201"))
+		(pad "" smd rect (at 4 0) (size 1.2 0.8) (layers) (uuid "22222222-2222-2222-2222-222222222202"))
+		(pad "" np_thru_hole circle (at 8 0) (size 3.0 3.0) (drill 3.0) (layers) (uuid "22222222-2222-2222-2222-222222222203"))
+	)
+)
+"""
+    (tmp_path / "legacy.kicad_pcb").write_text(legacy_sexpr, encoding="utf-8")
+
+    with KiCad11Server(tmp_path, "legacy.kicad_pcb") as kicad:
+        board = kicad.get_board()
+        # Re-annotated U1 -> U12 kept, deleted U_DELETED pruned, persisted to embedded file.
+        resolved, active_records, did_change = core.reconcile_disabled_pads(board, persist_cleanup=True)
+        assert did_change is True
+        assert len(resolved) == 1
+        assert resolved[0].footprint_ref == "U12"
+        assert resolved[0].pad_number == "1"
+        assert list(active_records.keys()) == ["22222222-2222-2222-2222-222222222201"]
+        assert core.STATE_EMBEDDED_FILENAME in _embedded_file_names(board)
+
+        # Untracked scan finds pad ...02 and ignores NPTH mounting hole ...03.
+        untracked = core.find_untracked_disabled_pads(board, set(active_records.keys()))
+        assert [entry.pad.id.value for entry in untracked] == ["22222222-2222-2222-2222-222222222202"]
+
+        # Enable legacy pad + untracked pad.
+        summary = core.enable_pads(board, [resolved[0].pad, untracked[0].pad], allow_untracked=True)
+        assert summary.changed_count == 2
+        by_id = {pad.id.value: pad for pad in board.get_pads()}
+        assert by_id["22222222-2222-2222-2222-222222222201"].number == "1"
+        assert by_id["22222222-2222-2222-2222-222222222201"].net.name == "SIG_A"
+        assert (
+            by_id["22222222-2222-2222-2222-222222222201"].symbol_pin.type
+            == base_types_pb2.ElectricalPinType.EPT_BIDIRECTIONAL
+        )
+        assert _layer_names(by_id["22222222-2222-2222-2222-222222222202"]) == {
+            "F.Cu",
+            "F.Mask",
+            "F.Paste",
+        }
+
+
+@pytest.mark.skipif(not _docker_available(), reason=f"{KICAD_11_IMAGE} Docker image not available")
+def test_kicad11_gerbers_and_drc(tmp_path: Path) -> None:
+    """Confirm disabled SMD/PTH pads vanish from all 6 Gerbers and DRC runs cleanly."""
+    gerber_board_sexpr = """(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(general (thickness 1.6))
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(13 "F.Paste" user)
+		(15 "B.Paste" user)
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(25 "Edge.Cuts" user)
+	)
+	(net 0 "")
+	(net 1 "VCC")
+	(gr_rect
+		(start 0 0)
+		(end 30 30)
+		(stroke (width 0.1) (type solid))
+		(fill no)
+		(layer "Edge.Cuts")
+		(uuid "00000000-0000-0000-0000-000000000077")
+	)
+	(footprint "Test:U1"
+		(layer "F.Cu")
+		(uuid "eeee1111-1111-1111-1111-111111111111")
+		(at 15 15)
+		(property "Reference" "U1"
+			(at 0 -4 0)
+			(layer "F.SilkS")
+			(uuid "eeee1111-1111-1111-1111-111111111112")
+			(effects (font (size 1 1)))
+		)
+		(pad "1" smd rect (at 0 0) (size 2.0 1.0) (layers "F.Cu" "F.Mask" "F.Paste") (net 1 "VCC") (uuid "ffff1111-1111-1111-1111-111111111101"))
+		(pad "2" thru_hole circle (at 5 0) (size 2.0 2.0) (drill 0.9) (layers "*.Cu" "*.Mask") (net 1 "VCC") (uuid "ffff1111-1111-1111-1111-111111111102"))
+	)
+)
+"""
+    (tmp_path / "board_disabled.kicad_pcb").write_text(gerber_board_sexpr, encoding="utf-8")
+    (tmp_path / "gerbers_disabled").mkdir()
+    (tmp_path / "gerbers_enabled").mkdir()
+
+    with KiCad11Server(tmp_path, "board_disabled.kicad_pcb") as kicad:
+        board = kicad.get_board()
+        summary = core.disable_pads(board, board.get_pads())
+        assert summary.changed_count == 2
+        board.save()
+
+    # Copy saved disabled board and re-enable inside a fresh KiCad 11 server.
+    shutil.copy2(tmp_path / "board_disabled.kicad_pcb", tmp_path / "board_enabled.kicad_pcb")
+    with KiCad11Server(tmp_path, "board_enabled.kicad_pcb") as kicad2:
+        board2 = kicad2.get_board()
+        enable_summary = core.enable_pads_by_number(board2, "1-2", footprint_refs=["U1"])
+        assert enable_summary.changed_count == 2
+        board2.save()
+
+    for pcb_name, out_name in (
+        ("board_disabled.kicad_pcb", "gerbers_disabled"),
+        ("board_enabled.kicad_pcb", "gerbers_enabled"),
+    ):
+        result = _run_kicad11_cli(
+            tmp_path,
+            [
                 "pcb",
                 "export",
                 "gerbers",
                 "--layers",
                 "F.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste",
                 "--output",
-                str(out_dir),
-                str(pcb_file),
+                f"/work/{out_name}",
+                f"/work/{pcb_name}",
             ],
-            capture_output=True,
-            text=True,
-            check=False,
         )
-        assert gerber_result.returncode == 0, gerber_result.stderr
+        assert result.returncode == 0, result.stderr
 
-    # On Gerber files, a flashed pad emits a D03 command ("D03*").
     expected_enabled_flash = {
         "F_Cu.gtl": True,
         "B_Cu.gbl": True,
@@ -501,63 +792,30 @@ def test_kicad_cli_gerbers_and_drc(tmp_path: Path) -> None:
         "B_Paste.gbp": False,
     }
     for suffix, expect_enabled in expected_enabled_flash.items():
-        disabled_matches = list(disabled_gerbers.glob(f"*{suffix}"))
-        enabled_matches = list(enabled_gerbers.glob(f"*{suffix}"))
-        assert len(disabled_matches) == 1
-        assert len(enabled_matches) == 1
-        disabled_text = disabled_matches[0].read_text(encoding="utf-8")
-        enabled_text = enabled_matches[0].read_text(encoding="utf-8")
-        assert "D03*" not in disabled_text, f"Unexpected flash in {disabled_matches[0]}"
-        assert ("D03*" in enabled_text) is expect_enabled, f"Unexpected flash state in {enabled_matches[0]}"
+        disabled_files = list((tmp_path / "gerbers_disabled").glob(f"*{suffix}"))
+        enabled_files = list((tmp_path / "gerbers_enabled").glob(f"*{suffix}"))
+        assert len(disabled_files) == 1
+        assert len(enabled_files) == 1
+        assert "D03*" not in disabled_files[0].read_text(encoding="utf-8"), (
+            f"Unexpected flash in {disabled_files[0]}"
+        )
+        assert ("D03*" in enabled_files[0].read_text(encoding="utf-8")) is expect_enabled, (
+            f"Unexpected flash state in {enabled_files[0]}"
+        )
 
-    # Run kicad-cli DRC on the disabled-pad board and confirm valid JSON report.
-    drc_json_path = tmp_path / "drc.json"
-    drc_result = subprocess.run(
+    drc_result = _run_kicad11_cli(
+        tmp_path,
         [
-            "kicad-cli",
             "pcb",
             "drc",
             "--format",
             "json",
             "--output",
-            str(drc_json_path),
-            str(disabled_pcb),
+            "/work/drc.json",
+            "/work/board_disabled.kicad_pcb",
         ],
-        capture_output=True,
-        text=True,
-        check=False,
     )
     assert drc_result.returncode == 0, drc_result.stderr
-    drc_report = json.loads(drc_json_path.read_text(encoding="utf-8"))
+    drc_report = json.loads((tmp_path / "drc.json").read_text(encoding="utf-8"))
     assert "violations" in drc_report
     assert "unconnected_items" in drc_report
-
-
-def test_action_plugins_icons_and_kicad_symlink() -> None:
-    """Verify ActionPlugin metadata, 24x24 RGBA PNG icons, and KiCad 10 symlink."""
-    disable_plugin = actions.DisablePadAction()
-    enable_plugin = actions.EnablePadAction()
-
-    assert disable_plugin.GetName() == "Disable Pad"
-    assert enable_plugin.GetName() == "Enable Pad"
-    assert disable_plugin.GetShowToolbarButton() is True
-    assert enable_plugin.GetShowToolbarButton() is True
-
-    icon_paths = [
-        Path(disable_plugin.GetIconFileName(False)),
-        Path(disable_plugin.GetIconFileName(True)),
-        Path(enable_plugin.GetIconFileName(False)),
-        Path(enable_plugin.GetIconFileName(True)),
-    ]
-    for icon_path in icon_paths:
-        assert icon_path.is_file(), f"Missing icon: {icon_path}"
-        with Image.open(icon_path) as image:
-            assert image.size == (24, 24)
-            assert image.mode == "RGBA"
-
-    # Verify the KiCad plugins symlink only when present on the current machine,
-    # so fresh clones on other systems can still run the full test suite cleanly.
-    if KICAD_SYMLINK_PATH.exists() or KICAD_SYMLINK_PATH.is_symlink():
-        assert KICAD_SYMLINK_PATH.is_symlink()
-        assert KICAD_SYMLINK_PATH.resolve() == (PROJECT_ROOT / "disable_pad").resolve()
-        assert (KICAD_SYMLINK_PATH / "__init__.py").is_file()

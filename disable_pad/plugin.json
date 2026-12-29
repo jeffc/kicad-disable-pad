@@ -1,0 +1,44 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.github.jeffc.kicad-disable-pad",
+  "name": "Disable Pad",
+  "description": "Reversibly remove selected PCB pads from all copper, paste, and solder mask layers and restore them later by selection or pad number.",
+  "runtime": {
+    "type": "python",
+    "min_version": "3.10"
+  },
+  "actions": [
+    {
+      "identifier": "disable-pad",
+      "name": "Disable Pad",
+      "description": "Remove selected pad(s) from all copper, paste, and mask layers while saving their state so they can be re-enabled later",
+      "show-button": true,
+      "scopes": [
+        "pcb"
+      ],
+      "entrypoint": "disable_pad_action.py",
+      "icons-light": [
+        "icons/disable_pad_light.png"
+      ],
+      "icons-dark": [
+        "icons/disable_pad_dark.png"
+      ]
+    },
+    {
+      "identifier": "enable-pad",
+      "name": "Enable Pad",
+      "description": "Restore previously disabled pad(s) to their original copper, paste, and mask layers (for selected pad(s) or by footprint and pad number)",
+      "show-button": true,
+      "scopes": [
+        "pcb"
+      ],
+      "entrypoint": "enable_pad_action.py",
+      "icons-light": [
+        "icons/enable_pad_light.png"
+      ],
+      "icons-dark": [
+        "icons/enable_pad_dark.png"
+      ]
+    }
+  ]
+}

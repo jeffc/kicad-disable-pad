@@ -1,52 +1,140 @@
-"""Headless core logic for disabling and re-enabling KiCad PCB pads.
+"""Headless IPC API core logic for disabling and re-enabling KiCad PCB pads.
 
-This module intentionally does NOT import ``wx`` so it can be exercised directly
-inside unit tests, CLI scripts, and KiCad's embedded Python runtime alike.
+This module uses KiCad's official ``kicad-python`` (``kipy``) IPC API and has
+ZERO ``pcbnew`` (SWIG) or GUI imports, so it works on KiCad 10.0.7+ and KiCad 11+
+and can be tested headlessly against ``kicad-cli api-server``.
 
-Key KiCad 10 persistence details handled here:
-1. When all copper, paste, and mask layers are removed from a pad, KiCad 10 sets
-   ``pad.CanHaveNumber()`` to ``False``. The pad number stays visible in memory
-   until the file is reloaded, at which point KiCad clears ``pad.GetNumber()`` to
-   ``""``. However, ``pad.m_Uuid``, geometry, custom primitives, padstack modes,
-   drill size, net, pin function, and pin type are preserved.
-2. Disabled pad metadata is therefore stored inside the board's own S-expression
-   properties table (``board.GetProperties()`` / ``board.SetProperties()``) under
-   ``STATE_PROPERTY_KEY``, serialized as compact JSON. When the last disabled pad
-   is restored, that property key is deleted so the ``.kicad_pcb`` stays clean.
-3. On re-enable, ``pad.SetLayerSet(restored_layers)`` MUST be called BEFORE
-   ``pad.SetNumber(saved_pad_number)``, otherwise KiCad ignores the pad number
-   while ``CanHaveNumber()`` is still ``False``.
-4. Layer names are serialized via ``pcbnew.LSET.Name(layer_id)`` and restored via
-   ``pcbnew.LSET.NameToLayer(layer_name)`` (unlike ``BOARD.GetStandardLayerName``,
-   which returns UI labels such as ``"F.Silkscreen"`` that ``NameToLayer`` rejects).
-5. KiCad 10 forcibly re-populates all copper layers on ``PAD_ATTRIB_PTH`` pads
-   whose layer set is empty during ``LoadBoard`` and Gerber export. Disabled PTH
-   pads are therefore temporarily switched to ``PAD_ATTRIB_NPTH`` while their
-   layers are empty—preserving drill geometry, offset, primitives, and custom
-   padstacks verbatim and keeping the unplated hole visible/selectable—and
-   switched back to ``PAD_ATTRIB_PTH`` before restoring layers and pad number.
+Verified KiCad 10/11 IPC behaviors handled by this module:
+1. **Mutate pads through their parent ``FootprintInstance``**: Calling
+   ``board.update_items([pad])`` silently drops changes to footprint pads in
+   KiCad 11.0.0-rc1's ``api-server`` (even though the RPC echoes the edited
+   proto). Editing pads inside ``footprint.definition.pads`` and passing the
+   parent ``FootprintInstance`` objects to ``board.update_items(...)`` persists
+   reliably across reloads and Gerber exports.
+2. **Pad numbers are cleared on reload when copper layers are absent**: Saving
+   and reloading a pad without copper layers clears ``pad.number`` to ``""`` in
+   both KiCad 10 and KiCad 11. Pad UUIDs, geometry, custom primitives, drill
+   settings, and custom padstacks remain intact.
+3. **PTH pads are refilled on reload unless switched to ``PT_NPTH``**: KiCad 10
+   and KiCad 11.0.0-rc1 forcibly re-populate all copper layers on ``PT_PTH``
+   pads with empty layer lists during load/Gerber export. Disabling a ``PT_PTH``
+   pad temporarily switches it to ``PT_NPTH`` while leaving its drill, shape,
+   size, and ``PST_CUSTOM`` padstack intact (and keeping the unplated hole
+   visible and selectable on canvas). Enabling switches it back to ``PT_PTH``
+   alongside its restored layers, pad number, net, and symbol pin metadata.
+4. **State persistence via board embedded files**: Because the IPC API does
+   not expose arbitrary ``(property ...)`` pairs on ``BOARD``, reversible state
+   is stored as a compact JSON file named ``disable_pad_state.json`` inside the
+   board's embedded files (``board.get_embedded_files()`` /
+   ``board.set_embedded_files()``), encoded with ``EmbeddedFile.from_bytes``
+   (base64-encoded zstd). When no disabled pads remain, that file is removed
+   while leaving all unrelated embedded files untouched. Boards created by the
+   earlier SWIG version storing ``(property "disable_pad.disabled_pads.v1" ...)``
+   are detected and read transparently as a legacy fallback.
 """
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import json
+import math
 import re
 from typing import Iterable, Optional
 
-import pcbnew
+from kipy.board import Board
+from kipy.board_types import (
+    FootprintInstance,
+    Net,
+    Pad,
+    PadType,
+    SolderMaskMode,
+    SolderPasteMode,
+)
+from kipy.common_types import EmbeddedFile, EmbeddedFileType
+from kipy.proto.board.board_types_pb2 import BoardLayer
+from kipy.proto.common.types import base_types_pb2
+from kipy.util.board_layer import (
+    COPPER_LAYERS,
+    canonical_name,
+    layer_from_canonical_name,
+)
+import zstandard
 
-# Board property key used inside `.kicad_pcb` to store reversible disabled pad state.
-STATE_PROPERTY_KEY = "disable_pad.disabled_pads.v1"
+# Embedded file name stored inside `.kicad_pcb` for reversible disabled-pad state.
+STATE_EMBEDDED_FILENAME = "disable_pad_state.json"
 STATE_SCHEMA_VERSION = 1
 
-# Safety cap for numeric range expansion (e.g., "1-1000") so typos cannot allocate huge lists.
+# Legacy SWIG board property name supported for seamless read-only migration.
+LEGACY_SWIG_PROPERTY_KEY = "disable_pad.disabled_pads.v1"
+
+# Safety cap for numeric range expansion (e.g. "1-1000").
 MAX_PAD_RANGE_SPAN = 1000
 
-# Regular expressions used by natural sorting and pad-number range parsing.
+# Rounding tolerance (nanometers) for matching footprint-relative pad coordinates
+# after rotation/translation trig operations.
+REL_POS_MATCH_TOLERANCE_NM = 100
+
+# Every layer stripped when a pad is disabled: all copper, paste, and mask layers.
+REMOVED_LAYERS: frozenset[BoardLayer.ValueType] = frozenset(COPPER_LAYERS) | frozenset(
+    (
+        BoardLayer.BL_F_Paste,
+        BoardLayer.BL_B_Paste,
+        BoardLayer.BL_F_Mask,
+        BoardLayer.BL_B_Mask,
+    )
+)
+
+# Symmetric front/back swap table used when a footprint is flipped while disabled.
+FRONT_BACK_LAYER_SWAP: dict[BoardLayer.ValueType, BoardLayer.ValueType] = {
+    BoardLayer.BL_F_Cu: BoardLayer.BL_B_Cu,
+    BoardLayer.BL_B_Cu: BoardLayer.BL_F_Cu,
+    BoardLayer.BL_F_Mask: BoardLayer.BL_B_Mask,
+    BoardLayer.BL_B_Mask: BoardLayer.BL_F_Mask,
+    BoardLayer.BL_F_Paste: BoardLayer.BL_B_Paste,
+    BoardLayer.BL_B_Paste: BoardLayer.BL_F_Paste,
+    BoardLayer.BL_F_SilkS: BoardLayer.BL_B_SilkS,
+    BoardLayer.BL_B_SilkS: BoardLayer.BL_F_SilkS,
+    BoardLayer.BL_F_Adhes: BoardLayer.BL_B_Adhes,
+    BoardLayer.BL_B_Adhes: BoardLayer.BL_F_Adhes,
+    BoardLayer.BL_F_CrtYd: BoardLayer.BL_B_CrtYd,
+    BoardLayer.BL_B_CrtYd: BoardLayer.BL_F_CrtYd,
+    BoardLayer.BL_F_Fab: BoardLayer.BL_B_Fab,
+    BoardLayer.BL_B_Fab: BoardLayer.BL_F_Fab,
+}
+
+# Legacy SWIG PAD_ATTRIB_* integer values -> IPC PadType enum names.
+_LEGACY_PAD_ATTR_TO_TYPE: dict[int, str] = {
+    0: "PT_PTH",
+    1: "PT_SMD",
+    2: "PT_EDGE_CONNECTOR",
+    3: "PT_NPTH",
+}
+
+# Legacy KiCad string pin types -> IPC ElectricalPinType enum names.
+_LEGACY_PIN_TYPE_TO_ENUM: dict[str, str] = {
+    "input": "EPT_INPUT",
+    "output": "EPT_OUTPUT",
+    "bidirectional": "EPT_BIDIRECTIONAL",
+    "tri_state": "EPT_TRISTATE",
+    "tristate": "EPT_TRISTATE",
+    "passive": "EPT_PASSIVE",
+    "free": "EPT_FREE",
+    "unspecified": "EPT_UNSPECIFIED",
+    "power_in": "EPT_POWER_IN",
+    "power_out": "EPT_POWER_OUT",
+    "open_collector": "EPT_OPEN_COLLECTOR",
+    "open_emitter": "EPT_OPEN_EMITTER",
+    "unconnected": "EPT_UNCONNECTED",
+    "no_connect": "EPT_UNCONNECTED",
+}
+
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 _SPLIT_SPEC_RE = re.compile(r"[\s,;]+")
 _NUMERIC_RANGE_RE = re.compile(r"^(\d+)-(\d+)$")
+_LEGACY_PROPERTY_PREFIX_RE = re.compile(
+    r'\(\s*property\s+"' + re.escape(LEGACY_SWIG_PROPERTY_KEY) + r'"\s+"',
+)
 
 
 @dataclass
@@ -59,13 +147,17 @@ class DisabledPadRecord:
     pad_number: str
     footprint_flipped: bool
     fp_rel_pos_nm: tuple[int, int]
-    pad_attribute: int
+    pad_type: str
     original_layers: list[str]
-    original_layers_hex: str
     removed_layers: list[str]
-    net_name: str
-    pin_function: str
-    pin_type: str
+    front_mask_mode: str = "SMM_UNKNOWN"
+    front_paste_mode: str = "SPM_UNKNOWN"
+    back_mask_mode: str = "SMM_UNKNOWN"
+    back_paste_mode: str = "SPM_UNKNOWN"
+    net_name: str = ""
+    pin_name: str = ""
+    pin_type: str = "EPT_UNKNOWN"
+    pin_no_connect: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Convert this record into a JSON-serializable dictionary."""
@@ -76,23 +168,46 @@ class DisabledPadRecord:
             "pad_number": self.pad_number,
             "footprint_flipped": bool(self.footprint_flipped),
             "fp_rel_pos_nm": [int(self.fp_rel_pos_nm[0]), int(self.fp_rel_pos_nm[1])],
-            "pad_attribute": int(self.pad_attribute),
+            "pad_type": self.pad_type,
             "original_layers": list(self.original_layers),
-            "original_layers_hex": self.original_layers_hex,
             "removed_layers": list(self.removed_layers),
+            "front_mask_mode": self.front_mask_mode,
+            "front_paste_mode": self.front_paste_mode,
+            "back_mask_mode": self.back_mask_mode,
+            "back_paste_mode": self.back_paste_mode,
             "net_name": self.net_name,
-            "pin_function": self.pin_function,
+            "pin_name": self.pin_name,
             "pin_type": self.pin_type,
+            "pin_no_connect": bool(self.pin_no_connect),
         }
 
     @classmethod
     def from_dict(cls, raw_data: dict[str, object]) -> "DisabledPadRecord":
-        """Reconstruct a record from a parsed JSON dictionary."""
+        """Reconstruct a record from either IPC v1 JSON or legacy SWIG v1 JSON."""
         raw_pos = raw_data.get("fp_rel_pos_nm", [0, 0])
         if isinstance(raw_pos, (list, tuple)) and len(raw_pos) == 2:
             rel_pos_nm = (int(raw_pos[0]), int(raw_pos[1]))
         else:
             rel_pos_nm = (0, 0)
+
+        # Support both IPC string pad_type and legacy SWIG integer pad_attribute.
+        if "pad_type" in raw_data:
+            pad_type_name = str(raw_data.get("pad_type", "PT_SMD"))
+        else:
+            legacy_attr = int(raw_data.get("pad_attribute", 1))
+            pad_type_name = _LEGACY_PAD_ATTR_TO_TYPE.get(legacy_attr, "PT_SMD")
+
+        # Support both IPC symbol_pin fields and legacy SWIG pin_function/pin_type.
+        pin_name = str(raw_data.get("pin_name", raw_data.get("pin_function", "")))
+        raw_pin_type = raw_data.get("pin_type", "EPT_UNKNOWN")
+        if isinstance(raw_pin_type, int):
+            pin_type_name = _electrical_pin_type_to_name(raw_pin_type)
+        else:
+            pin_type_text = str(raw_pin_type)
+            if pin_type_text.startswith("EPT_"):
+                pin_type_name = pin_type_text
+            else:
+                pin_type_name = _LEGACY_PIN_TYPE_TO_ENUM.get(pin_type_text.lower(), "EPT_UNKNOWN")
 
         return cls(
             pad_uuid=str(raw_data.get("pad_uuid", "")),
@@ -101,22 +216,26 @@ class DisabledPadRecord:
             pad_number=str(raw_data.get("pad_number", "")),
             footprint_flipped=bool(raw_data.get("footprint_flipped", False)),
             fp_rel_pos_nm=rel_pos_nm,
-            pad_attribute=int(raw_data.get("pad_attribute", pcbnew.PAD_ATTRIB_SMD)),
+            pad_type=pad_type_name,
             original_layers=[str(name) for name in raw_data.get("original_layers", [])],
-            original_layers_hex=str(raw_data.get("original_layers_hex", "")),
             removed_layers=[str(name) for name in raw_data.get("removed_layers", [])],
+            front_mask_mode=str(raw_data.get("front_mask_mode", "SMM_UNKNOWN")),
+            front_paste_mode=str(raw_data.get("front_paste_mode", "SPM_UNKNOWN")),
+            back_mask_mode=str(raw_data.get("back_mask_mode", "SMM_UNKNOWN")),
+            back_paste_mode=str(raw_data.get("back_paste_mode", "SPM_UNKNOWN")),
             net_name=str(raw_data.get("net_name", "")),
-            pin_function=str(raw_data.get("pin_function", "")),
-            pin_type=str(raw_data.get("pin_type", "")),
+            pin_name=pin_name,
+            pin_type=pin_type_name,
+            pin_no_connect=bool(raw_data.get("pin_no_connect", False)),
         )
 
 
 @dataclass
 class ResolvedDisabledPad:
-    """Live board pad paired with its metadata (or untracked fallback information)."""
+    """Live board pad paired with its parent footprint and saved metadata."""
 
-    pad: pcbnew.PAD
-    footprint: Optional[pcbnew.FOOTPRINT]
+    pad: Pad
+    footprint: Optional[FootprintInstance]
     record: Optional[DisabledPadRecord]
     is_tracked: bool
     footprint_ref: str
@@ -146,72 +265,140 @@ class OperationSummary:
         return len(self.skipped_pads)
 
 
-def build_removed_layers_mask() -> pcbnew.LSET:
-    """Return an ``LSET`` containing every copper, solder-paste, and solder-mask layer."""
-    removed_mask = pcbnew.LSET()
-    removed_mask.AddLayerSet(pcbnew.LSET.AllCuMask())
-    for layer_id in (pcbnew.F_Paste, pcbnew.B_Paste, pcbnew.F_Mask, pcbnew.B_Mask):
-        removed_mask.AddLayer(layer_id)
-    return removed_mask
+def _pad_type_to_name(pad_type_value: int) -> str:
+    """Convert a ``PadType`` enum integer to its stable proto name."""
+    try:
+        return str(PadType.Name(pad_type_value))
+    except ValueError:
+        return "PT_UNKNOWN"
 
 
-def layer_set_to_canonical_names(layer_set: pcbnew.LSET) -> list[str]:
-    """Serialize an ``LSET`` to canonical KiCad layer names using ``LSET.Name``."""
-    return [str(pcbnew.LSET.Name(layer_id)) for layer_id in layer_set.Seq()]
+def _name_to_pad_type(pad_type_name: str) -> PadType.ValueType:
+    """Convert a ``PadType`` proto name back to its enum integer."""
+    try:
+        return PadType.Value(pad_type_name)
+    except ValueError:
+        return PadType.PT_SMD
 
 
-def canonical_names_to_layer_set(
-    layer_names: Iterable[str],
-    fallback_hex: str = "",
-) -> pcbnew.LSET:
-    """Restore an ``LSET`` from canonical layer names, falling back to a hex bitmask.
+def _solder_mask_mode_to_name(mode_value: int) -> str:
+    """Convert a ``SolderMaskMode`` enum integer to its stable proto name."""
+    try:
+        return str(SolderMaskMode.Name(mode_value))
+    except ValueError:
+        return "SMM_UNKNOWN"
 
-    ``pcbnew.LSET.ParseHex`` takes exactly one argument (the hex string) in KiCad 10.
-    """
-    restored_set = pcbnew.LSET()
+
+def _name_to_solder_mask_mode(mode_name: str) -> SolderMaskMode.ValueType:
+    """Convert a ``SolderMaskMode`` proto name back to its enum integer."""
+    try:
+        return SolderMaskMode.Value(mode_name)
+    except ValueError:
+        return SolderMaskMode.SMM_UNKNOWN
+
+
+def _solder_paste_mode_to_name(mode_value: int) -> str:
+    """Convert a ``SolderPasteMode`` enum integer to its stable proto name."""
+    try:
+        return str(SolderPasteMode.Name(mode_value))
+    except ValueError:
+        return "SPM_UNKNOWN"
+
+
+def _name_to_solder_paste_mode(mode_name: str) -> SolderPasteMode.ValueType:
+    """Convert a ``SolderPasteMode`` proto name back to its enum integer."""
+    try:
+        return SolderPasteMode.Value(mode_name)
+    except ValueError:
+        return SolderPasteMode.SPM_UNKNOWN
+
+
+def _electrical_pin_type_to_name(pin_type_value: int) -> str:
+    """Convert an ``ElectricalPinType`` enum integer to its stable proto name."""
+    try:
+        return str(base_types_pb2.ElectricalPinType.Name(pin_type_value))
+    except ValueError:
+        return "EPT_UNKNOWN"
+
+
+def _name_to_electrical_pin_type(pin_type_name: str) -> base_types_pb2.ElectricalPinType.ValueType:
+    """Convert an ``ElectricalPinType`` proto name back to its enum integer."""
+    try:
+        return base_types_pb2.ElectricalPinType.Value(pin_type_name)
+    except ValueError:
+        return base_types_pb2.ElectricalPinType.EPT_UNKNOWN
+
+
+def layers_to_canonical_names(layers: Iterable[BoardLayer.ValueType]) -> list[str]:
+    """Serialize ``BoardLayer`` enum values into canonical KiCad layer names."""
+    names: list[str] = []
+    for layer_id in layers:
+        name = canonical_name(layer_id)
+        if name != "Unknown":
+            names.append(name)
+    return names
+
+
+def canonical_names_to_layers(layer_names: Iterable[str]) -> list[BoardLayer.ValueType]:
+    """Deserialize canonical KiCad layer names into ``BoardLayer`` enum values."""
+    layer_ids: list[BoardLayer.ValueType] = []
     for layer_name in layer_names:
-        layer_id = pcbnew.LSET.NameToLayer(str(layer_name))
-        if layer_id >= 0:
-            restored_set.AddLayer(layer_id)
-
-    if not list(restored_set.Seq()) and fallback_hex:
-        fallback_set = pcbnew.LSET()
-        fallback_set.ParseHex(str(fallback_hex))
-        return fallback_set
-
-    return restored_set
+        layer_id = layer_from_canonical_name(str(layer_name))
+        if layer_id != BoardLayer.BL_UNKNOWN:
+            layer_ids.append(layer_id)
+    return layer_ids
 
 
-def layer_set_to_display_names(board: pcbnew.BOARD, layer_set: pcbnew.LSET) -> list[str]:
-    """Format an ``LSET`` into concise, human-readable layer names for dialogs."""
-    layer_ids = list(layer_set.Seq())
-    if not layer_ids:
+def flip_standard_layers(
+    layers: Iterable[BoardLayer.ValueType],
+) -> list[BoardLayer.ValueType]:
+    """Mirror front/back standard layers while leaving inner and user layers unchanged."""
+    return [FRONT_BACK_LAYER_SWAP.get(layer_id, layer_id) for layer_id in layers]
+
+
+def layers_to_display_names(
+    board: Optional[Board],
+    layers: Iterable[BoardLayer.ValueType],
+    enabled_layers: Optional[set[BoardLayer.ValueType]] = None,
+    layer_name_cache: Optional[dict[BoardLayer.ValueType, str]] = None,
+) -> list[str]:
+    """Format a sequence of ``BoardLayer`` values into concise UI display labels."""
+    layer_list = list(layers)
+    if not layer_list:
         return []
 
-    layer_id_set = set(layer_ids)
-    # Determine all copper layers enabled on this board (or fall back to AllCuMask).
-    enabled_copper_ids = [
-        layer_id
-        for layer_id in pcbnew.LSET.AllCuMask().Seq()
-        if board.IsLayerEnabled(layer_id)
-    ]
-    all_copper_ids = set(pcbnew.LSET.AllCuMask().Seq())
+    layer_set = set(layer_list)
+    copper_set = set(COPPER_LAYERS)
+
+    if enabled_layers is None and board is not None:
+        enabled_layers = set(board.get_enabled_layers())
+    enabled_copper = [layer_id for layer_id in COPPER_LAYERS if enabled_layers and layer_id in enabled_layers]
+
+    collapse_copper = False
+    if copper_set.issubset(layer_set):
+        collapse_copper = True
+    elif len(enabled_copper) > 2 and set(enabled_copper).issubset(layer_set):
+        collapse_copper = True
 
     display_names: list[str] = []
-    collapse_copper = False
-    if len(all_copper_ids.intersection(layer_id_set)) == len(all_copper_ids):
-        collapse_copper = True
-    elif len(enabled_copper_ids) > 2 and set(enabled_copper_ids).issubset(layer_id_set):
-        collapse_copper = True
-
     if collapse_copper:
         display_names.append("*.Cu")
 
-    for layer_id in layer_ids:
-        if collapse_copper and layer_id in all_copper_ids:
+    for layer_id in layer_list:
+        if collapse_copper and layer_id in copper_set:
             continue
-        display_name = str(board.GetLayerName(layer_id)) or str(pcbnew.LSET.Name(layer_id))
-        display_names.append(display_name)
+        if layer_name_cache is not None and layer_id in layer_name_cache:
+            label = layer_name_cache[layer_id]
+        elif board is not None:
+            try:
+                label = str(board.get_layer_name(layer_id)) or canonical_name(layer_id)
+            except Exception:
+                label = canonical_name(layer_id)
+            if layer_name_cache is not None:
+                layer_name_cache[layer_id] = label
+        else:
+            label = canonical_name(layer_id)
+        display_names.append(label)
 
     return display_names
 
@@ -239,7 +426,7 @@ def parse_pad_number_spec(
     Examples:
     - ``"1"`` -> ``["1"]``
     - ``"1, 3, 5"`` -> ``["1", "3", "5"]``
-    - ``"1-4"`` -> ``["1", "2", "3", "4"]`` (unless ``"1-4"`` is literally in ``known_pad_numbers``)
+    - ``"1-4"`` -> ``["1", "2", "3", "4"]`` (unless ``"1-4"`` exists literally)
     - ``"A1, A2 GND"`` -> ``["A1", "A2", "GND"]``
     """
     cleaned_spec = str(spec_text).strip()
@@ -260,16 +447,15 @@ def parse_pad_number_spec(
         if not token:
             continue
 
-        # Preserve literal hyphenated pad names (e.g., "1-2") when they actually exist.
+        # Preserve literal hyphenated pad numbers (e.g. "1-2") when present on the board.
         if token in known_set:
             _append_unique(token)
             continue
 
         range_match = _NUMERIC_RANGE_RE.match(token)
         if range_match:
-            start_text, end_text = range_match.group(1), range_match.group(2)
-            start_value = int(start_text)
-            end_value = int(end_text)
+            start_value = int(range_match.group(1))
+            end_value = int(range_match.group(2))
             if start_value <= end_value and (end_value - start_value) <= MAX_PAD_RANGE_SPAN:
                 for pad_index in range(start_value, end_value + 1):
                     _append_unique(str(pad_index))
@@ -280,30 +466,94 @@ def parse_pad_number_spec(
     return expanded_numbers
 
 
-def _read_board_properties(board: pcbnew.BOARD) -> dict[str, str]:
-    """Read ``board.GetProperties()`` and normalize ``wxString`` keys/values to ``str``."""
-    raw_properties = board.GetProperties()
-    return {str(key): str(value) for key, value in raw_properties.items()}
+def compute_fp_relative_pos_nm(pad: Pad, footprint: Optional[FootprintInstance]) -> tuple[int, int]:
+    """Compute a pad's position in its footprint's unrotated local frame (nanometers).
+
+    Translates by ``-footprint.position`` and rotates by ``-footprint.orientation``
+    so the coordinates stay stable even when the footprint is moved or rotated.
+    """
+    if footprint is None:
+        return (int(pad.position.x), int(pad.position.y))
+
+    delta_x = int(pad.position.x) - int(footprint.position.x)
+    delta_y = int(pad.position.y) - int(footprint.position.y)
+    # Negate orientation angle in KiCad's screen-coordinate convention (Y increases downward).
+    angle_rad = -math.radians(float(footprint.orientation.degrees))
+    cos_angle = math.cos(angle_rad)
+    sin_angle = math.sin(angle_rad)
+    local_x = round(delta_x * cos_angle + delta_y * sin_angle)
+    local_y = round(-delta_x * sin_angle + delta_y * cos_angle)
+    return (int(local_x), int(local_y))
 
 
-def _write_board_properties(board: pcbnew.BOARD, properties: dict[str, str]) -> None:
-    """Replace board properties from a plain Python ``dict[str, str]``."""
-    property_map = pcbnew.MAP_STRING_STRING()
-    for key, value in properties.items():
-        property_map[str(key)] = str(value)
-    board.SetProperties(property_map)
+def _relative_positions_match(
+    first_nm: tuple[int, int],
+    second_nm: tuple[int, int],
+    tolerance_nm: int = REL_POS_MATCH_TOLERANCE_NM,
+) -> bool:
+    """Return ``True`` when two local positions match within ``tolerance_nm``."""
+    return (
+        abs(first_nm[0] - second_nm[0]) <= tolerance_nm
+        and abs(first_nm[1] - second_nm[1]) <= tolerance_nm
+    )
 
 
-def load_state_records(board: pcbnew.BOARD) -> dict[str, DisabledPadRecord]:
-    """Load persisted disabled-pad records from the board's property dictionary."""
-    properties = _read_board_properties(board)
-    raw_payload = properties.get(STATE_PROPERTY_KEY)
-    if not raw_payload:
+def _footprint_reference(footprint: Optional[FootprintInstance]) -> str:
+    """Return a footprint's reference string (e.g. ``"U1"``), or ``""`` if absent."""
+    if footprint is None:
+        return ""
+    return str(footprint.reference_field.text.value)
+
+
+def _footprint_is_flipped(footprint: Optional[FootprintInstance]) -> bool:
+    """Return ``True`` when the footprint is placed on the bottom copper side."""
+    return bool(footprint is not None and footprint.layer == BoardLayer.BL_B_Cu)
+
+
+def _pad_position_mm(pad: Pad) -> tuple[float, float]:
+    """Convert a pad's absolute board position from nanometers to millimeters."""
+    return (float(pad.position.x) / 1_000_000.0, float(pad.position.y) / 1_000_000.0)
+
+
+def _format_pad_label(
+    footprint_ref: str,
+    pad_number: str,
+    pad: Optional[Pad] = None,
+) -> str:
+    """Build a friendly human-readable pad label such as ``U1 pad 3``."""
+    display_ref = footprint_ref or "<no footprint>"
+    if pad_number:
+        return f"{display_ref} pad {pad_number}"
+    if pad is not None:
+        pos_x, pos_y = _pad_position_mm(pad)
+        return f"{display_ref} pad @ ({pos_x:.2f}, {pos_y:.2f} mm)"
+    return f"{display_ref} pad <unnamed>"
+
+
+def decode_embedded_file_bytes(embedded_file: EmbeddedFile) -> bytes:
+    """Decode ``EmbeddedFile.data`` (base64-encoded zstd) back to raw file bytes.
+
+    Falls back to treating ``data`` as raw bytes if it is already plain UTF-8 JSON.
+    """
+    raw_data = embedded_file.data
+    if not raw_data:
+        return b""
+
+    try:
+        compressed = base64.b64decode(raw_data, validate=False)
+        return zstandard.decompress(compressed)
+    except Exception:
+        return bytes(raw_data)
+
+
+def _parse_records_json(raw_json_bytes: bytes) -> dict[str, DisabledPadRecord]:
+    """Parse serialized disabled-pad JSON into a dict keyed by pad UUID."""
+    if not raw_json_bytes:
         return {}
 
     try:
-        parsed_payload = json.loads(raw_payload)
-    except json.JSONDecodeError:
+        parsed_payload = json.loads(raw_json_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
     if not isinstance(parsed_payload, dict):
@@ -325,127 +575,141 @@ def load_state_records(board: pcbnew.BOARD) -> dict[str, DisabledPadRecord]:
     return records
 
 
-def save_state_records(
-    board: pcbnew.BOARD,
-    records: dict[str, DisabledPadRecord],
-) -> None:
-    """Persist disabled-pad records inside ``.kicad_pcb`` board properties.
-
-    Preserves every unrelated board property. Deletes ``STATE_PROPERTY_KEY`` when
-    ``records`` is empty so clean boards carry no plugin metadata.
-    """
-    properties = _read_board_properties(board)
-    if not records:
-        if STATE_PROPERTY_KEY in properties:
-            del properties[STATE_PROPERTY_KEY]
-            _write_board_properties(board, properties)
-        return
-
-    payload = {
-        "schema_version": STATE_SCHEMA_VERSION,
-        "pads": {
-            pad_uuid: record.to_dict()
-            for pad_uuid, record in sorted(records.items(), key=lambda entry: entry[0])
-        },
-    }
-    properties[STATE_PROPERTY_KEY] = json.dumps(payload, separators=(",", ":"))
-    _write_board_properties(board, properties)
-
-
-def pad_has_removable_layers(pad: pcbnew.PAD) -> bool:
-    """Return ``True`` if ``pad`` currently occupies any copper, paste, or mask layer."""
-    removed_mask = build_removed_layers_mask()
-    current_layers = pad.GetLayerSet()
-    for layer_id in removed_mask.Seq():
-        if current_layers.Contains(layer_id):
-            return True
-    return False
-
-
-def _format_pad_label(footprint_ref: str, pad_number: str, pad: Optional[pcbnew.PAD] = None) -> str:
-    """Build a friendly human-readable pad identifier such as ``U1 pad 3``."""
-    display_ref = footprint_ref or "<no footprint>"
-    if pad_number:
-        return f"{display_ref} pad {pad_number}"
-    if pad is not None:
-        pos = pad.GetPosition()
-        return f"{display_ref} pad @ ({pcbnew.ToMM(pos.x):.2f}, {pcbnew.ToMM(pos.y):.2f} mm)"
-    return f"{display_ref} pad <unnamed>"
-
-
-def _get_parent_footprint(pad: pcbnew.PAD) -> Optional[pcbnew.FOOTPRINT]:
-    """Safely retrieve the parent ``FOOTPRINT`` of a pad, or ``None`` if unavailable."""
-    parent_fp = pad.GetParentFootprint()
-    if parent_fp is not None:
-        return parent_fp
-    parent_item = pad.GetParent()
-    if parent_item is None:
+def _extract_legacy_swig_property_json(board_sexpr: str) -> Optional[bytes]:
+    """Extract and unescape ``disable_pad.disabled_pads.v1`` from a KiCad S-expression."""
+    match = _LEGACY_PROPERTY_PREFIX_RE.search(board_sexpr)
+    if match is None:
         return None
+
+    cursor = match.end()
+    chars: list[str] = []
+    escape_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+
+    while cursor < len(board_sexpr):
+        current_char = board_sexpr[cursor]
+        if current_char == "\\" and cursor + 1 < len(board_sexpr):
+            next_char = board_sexpr[cursor + 1]
+            chars.append(escape_map.get(next_char, next_char))
+            cursor += 2
+            continue
+        if current_char == '"':
+            return "".join(chars).encode("utf-8")
+        chars.append(current_char)
+        cursor += 1
+
+    return None
+
+
+def load_state_records(board: Board) -> dict[str, DisabledPadRecord]:
+    """Load disabled-pad metadata from the board's embedded file (or legacy property)."""
+    embedded_files = board.get_embedded_files()
+    for embedded_file in embedded_files.files:
+        if embedded_file.name == STATE_EMBEDDED_FILENAME:
+            return _parse_records_json(decode_embedded_file_bytes(embedded_file))
+
+    # Seamless fallback for boards originally modified by the legacy SWIG plugin.
     try:
-        return pcbnew.Cast_to_FOOTPRINT(parent_item)
+        board_sexpr = board.get_as_string()
     except Exception:
-        return None
+        return {}
+
+    legacy_bytes = _extract_legacy_swig_property_json(board_sexpr)
+    if legacy_bytes is None:
+        return {}
+    return _parse_records_json(legacy_bytes)
 
 
-def _index_board_pads(
-    board: pcbnew.BOARD,
+def save_state_records(board: Board, records: dict[str, DisabledPadRecord]) -> None:
+    """Persist disabled-pad metadata inside ``disable_pad_state.json`` embedded in the board.
+
+    Preserves all unrelated embedded files untouched. Removes ``disable_pad_state.json``
+    when ``records`` is empty so restored boards carry no plugin state.
+    """
+    existing_files = [
+        embedded_file
+        for embedded_file in board.get_embedded_files().files
+        if embedded_file.name != STATE_EMBEDDED_FILENAME
+    ]
+
+    if records:
+        payload = {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "pads": {
+                pad_uuid: record.to_dict()
+                for pad_uuid, record in sorted(records.items(), key=lambda entry: entry[0])
+            },
+        }
+        encoded_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        state_file = EmbeddedFile.from_bytes(
+            encoded_bytes,
+            name=STATE_EMBEDDED_FILENAME,
+            type=EmbeddedFileType.EFT_OTHER,
+        )
+        existing_files.append(state_file)
+
+    board.set_embedded_files(existing_files)
+
+
+def pad_has_removable_layers(pad: Pad) -> bool:
+    """Return ``True`` if ``pad`` currently occupies any copper, paste, or mask layer."""
+    return any(layer_id in REMOVED_LAYERS for layer_id in pad.padstack.layers)
+
+
+def index_board_pads(
+    board: Board,
 ) -> tuple[
-    dict[str, tuple[pcbnew.PAD, pcbnew.FOOTPRINT]],
-    dict[str, pcbnew.FOOTPRINT],
-    dict[str, list[pcbnew.FOOTPRINT]],
+    dict[str, tuple[Pad, FootprintInstance]],
+    dict[str, FootprintInstance],
+    dict[str, list[FootprintInstance]],
 ]:
-    """Index all live pads by UUID, footprints by UUID, and footprints by reference."""
-    pads_by_uuid: dict[str, tuple[pcbnew.PAD, pcbnew.FOOTPRINT]] = {}
-    footprints_by_uuid: dict[str, pcbnew.FOOTPRINT] = {}
-    footprints_by_ref: dict[str, list[pcbnew.FOOTPRINT]] = {}
+    """Index all live pads by UUID using live ``FootprintInstance`` wrappers.
 
-    for footprint in board.GetFootprints():
-        fp_uuid = str(footprint.m_Uuid.AsString())
-        fp_ref = str(footprint.GetReference())
+    Every ``Pad`` returned in ``pads_by_uuid`` comes directly from
+    ``footprint.definition.pads`` so mutating it updates the parent
+    ``FootprintInstance`` protobuf in place, ready for ``board.update_items([fp])``.
+    """
+    pads_by_uuid: dict[str, tuple[Pad, FootprintInstance]] = {}
+    footprints_by_uuid: dict[str, FootprintInstance] = {}
+    footprints_by_ref: dict[str, list[FootprintInstance]] = {}
+
+    for footprint in board.get_footprints():
+        fp_uuid = str(footprint.id.value)
+        fp_ref = _footprint_reference(footprint)
         footprints_by_uuid[fp_uuid] = footprint
         footprints_by_ref.setdefault(fp_ref, []).append(footprint)
-        for pad in footprint.Pads():
-            pad_uuid = str(pad.m_Uuid.AsString())
+        for pad in footprint.definition.pads:
+            pad_uuid = str(pad.id.value)
             pads_by_uuid[pad_uuid] = (pad, footprint)
 
     return pads_by_uuid, footprints_by_uuid, footprints_by_ref
 
 
-def _pad_relative_position_nm(pad: pcbnew.PAD) -> tuple[int, int]:
-    """Return a pad's footprint-relative position in nanometers as an ``(x, y)`` tuple."""
-    rel_pos = pad.GetFPRelativePosition()
-    return (int(rel_pos.x), int(rel_pos.y))
-
-
-def _pad_position_mm(pad: pcbnew.PAD) -> tuple[float, float]:
-    """Return a pad's absolute board position in millimeters as an ``(x, y)`` tuple."""
-    abs_pos = pad.GetPosition()
-    return (float(pcbnew.ToMM(abs_pos.x)), float(pcbnew.ToMM(abs_pos.y)))
-
-
 def _make_resolved_pad(
-    board: pcbnew.BOARD,
-    pad: pcbnew.PAD,
-    footprint: Optional[pcbnew.FOOTPRINT],
+    board: Board,
+    pad: Pad,
+    footprint: Optional[FootprintInstance],
     record: Optional[DisabledPadRecord],
+    enabled_layers: set[BoardLayer.ValueType],
+    layer_name_cache: dict[BoardLayer.ValueType, str],
 ) -> ResolvedDisabledPad:
     """Build a ``ResolvedDisabledPad`` view object for UI display and filtering."""
-    fp_ref = str(footprint.GetReference()) if footprint is not None else (
-        record.footprint_ref if record is not None else ""
-    )
-    live_pad_number = str(pad.GetNumber())
+    fp_ref = _footprint_reference(footprint) or (record.footprint_ref if record is not None else "")
+    live_pad_number = str(pad.number)
     pad_number = record.pad_number if (record is not None and record.pad_number) else live_pad_number
-    live_net_name = str(pad.GetNetname())
+    live_net_name = str(pad.net.name)
     net_name = live_net_name or (record.net_name if record is not None else "")
 
     if record is not None:
-        removed_lset = canonical_names_to_layer_set(record.removed_layers)
-        removed_display_list = layer_set_to_display_names(board, removed_lset)
-        removed_layers_display = ", ".join(removed_display_list) if removed_display_list else (
-            ", ".join(record.removed_layers)
+        removed_layer_ids = canonical_names_to_layers(record.removed_layers)
+        display_names = layers_to_display_names(
+            board,
+            removed_layer_ids,
+            enabled_layers=enabled_layers,
+            layer_name_cache=layer_name_cache,
         )
+        removed_layers_display = ", ".join(display_names) if display_names else ", ".join(record.removed_layers)
         footprint_was_flipped = bool(
-            footprint is not None and footprint.IsFlipped() != record.footprint_flipped
+            footprint is not None and _footprint_is_flipped(footprint) != record.footprint_flipped
         )
         is_tracked = True
     else:
@@ -481,16 +745,16 @@ def _sort_resolved_pads(resolved_pads: list[ResolvedDisabledPad]) -> list[Resolv
 
 
 def reconcile_disabled_pads(
-    board: pcbnew.BOARD,
+    board: Board,
     persist_cleanup: bool = False,
 ) -> tuple[list[ResolvedDisabledPad], dict[str, DisabledPadRecord], bool]:
     """Match stored disabled-pad records against live pads and prune stale entries.
 
     Returns ``(resolved_pads, active_records, did_change)``.
 
-    A record is re-keyed conservatively if its pad UUID changed (for example after a
-    footprint replacement) and there is a single unambiguous empty-layer pad on the
-    same footprint with the exact same relative position and pad attribute.
+    A record whose UUID changed is conservatively re-keyed only when there is a
+    single unambiguous empty-layer pad on the same footprint with matching local
+    coordinates and compatible pad type (allowing ``PT_NPTH`` for disabled PTH pads).
     Records whose pads were deleted or already have copper/paste/mask layers restored
     are pruned from ``active_records``.
     """
@@ -498,13 +762,15 @@ def reconcile_disabled_pads(
     if not stored_records:
         return [], {}, False
 
-    pads_by_uuid, footprints_by_uuid, footprints_by_ref = _index_board_pads(board)
+    pads_by_uuid, footprints_by_uuid, footprints_by_ref = index_board_pads(board)
+    enabled_layers = set(board.get_enabled_layers())
+    layer_name_cache: dict[BoardLayer.ValueType, str] = {}
+
     active_records: dict[str, DisabledPadRecord] = {}
     resolved_pads: list[ResolvedDisabledPad] = []
     did_change = False
 
-    # First reserve every UUID matched directly so fallback matching never steals one.
-    directly_matched_uuids: set[str] = {
+    directly_matched_uuids = {
         pad_uuid for pad_uuid in stored_records if pad_uuid in pads_by_uuid
     }
     claimed_uuids: set[str] = set()
@@ -514,8 +780,6 @@ def reconcile_disabled_pads(
         matched_uuid = original_uuid
 
         if live_match is None:
-            # Conservative fallback: locate an unambiguous pad on the same footprint
-            # whose relative coordinates and pad attribute match and which is disabled.
             target_footprint = footprints_by_uuid.get(record.footprint_uuid)
             if target_footprint is None:
                 same_ref_footprints = footprints_by_ref.get(record.footprint_ref, [])
@@ -523,24 +787,22 @@ def reconcile_disabled_pads(
                     target_footprint = same_ref_footprints[0]
 
             if target_footprint is not None:
-                candidates: list[tuple[str, pcbnew.PAD, pcbnew.FOOTPRINT]] = []
-                for candidate_pad in target_footprint.Pads():
-                    candidate_uuid = str(candidate_pad.m_Uuid.AsString())
+                expected_pad_type = _name_to_pad_type(record.pad_type)
+                allowed_types = {expected_pad_type}
+                if expected_pad_type == PadType.PT_PTH:
+                    allowed_types.add(PadType.PT_NPTH)
+
+                candidates: list[tuple[str, Pad, FootprintInstance]] = []
+                for candidate_pad in target_footprint.definition.pads:
+                    candidate_uuid = str(candidate_pad.id.value)
                     if candidate_uuid in directly_matched_uuids or candidate_uuid in claimed_uuids:
                         continue
-                    expected_disabled_attr = (
-                        pcbnew.PAD_ATTRIB_NPTH
-                        if record.pad_attribute == pcbnew.PAD_ATTRIB_PTH
-                        else record.pad_attribute
-                    )
-                    if candidate_pad.GetAttribute() not in {
-                        record.pad_attribute,
-                        expected_disabled_attr,
-                    }:
+                    if candidate_pad.pad_type not in allowed_types:
                         continue
                     if pad_has_removable_layers(candidate_pad):
                         continue
-                    if _pad_relative_position_nm(candidate_pad) != record.fp_rel_pos_nm:
+                    candidate_rel_pos = compute_fp_relative_pos_nm(candidate_pad, target_footprint)
+                    if not _relative_positions_match(candidate_rel_pos, record.fp_rel_pos_nm):
                         continue
                     candidates.append((candidate_uuid, candidate_pad, target_footprint))
 
@@ -548,22 +810,20 @@ def reconcile_disabled_pads(
                     matched_uuid, matched_pad, matched_fp = candidates[0]
                     live_match = (matched_pad, matched_fp)
                     record.pad_uuid = matched_uuid
-                    record.footprint_uuid = str(matched_fp.m_Uuid.AsString())
+                    record.footprint_uuid = str(matched_fp.id.value)
                     did_change = True
 
         if live_match is None:
-            # Pad or footprint no longer exists on the board; prune stale metadata.
             did_change = True
             continue
 
         live_pad, live_footprint = live_match
         if pad_has_removable_layers(live_pad):
-            # User manually restored layers, updated footprint from library, or undid.
             did_change = True
             continue
 
-        live_fp_ref = str(live_footprint.GetReference())
-        live_fp_uuid = str(live_footprint.m_Uuid.AsString())
+        live_fp_ref = _footprint_reference(live_footprint)
+        live_fp_uuid = str(live_footprint.id.value)
         if record.footprint_ref != live_fp_ref or record.footprint_uuid != live_fp_uuid:
             record.footprint_ref = live_fp_ref
             record.footprint_uuid = live_fp_uuid
@@ -571,7 +831,16 @@ def reconcile_disabled_pads(
 
         claimed_uuids.add(matched_uuid)
         active_records[matched_uuid] = record
-        resolved_pads.append(_make_resolved_pad(board, live_pad, live_footprint, record))
+        resolved_pads.append(
+            _make_resolved_pad(
+                board,
+                live_pad,
+                live_footprint,
+                record,
+                enabled_layers=enabled_layers,
+                layer_name_cache=layer_name_cache,
+            )
+        )
 
     if did_change and persist_cleanup:
         save_state_records(board, active_records)
@@ -580,99 +849,126 @@ def reconcile_disabled_pads(
 
 
 def find_untracked_disabled_pads(
-    board: pcbnew.BOARD,
+    board: Board,
     tracked_uuids: set[str],
 ) -> list[ResolvedDisabledPad]:
-    """Find non-NPTH pads with no copper/paste/mask layers that lack plugin metadata.
+    """Find non-NPTH pads with no copper/paste/mask layers that lack saved metadata.
 
-    Mechanical ``PAD_ATTRIB_NPTH`` mounting holes are intentionally ignored because
-    they normally have no copper, paste, or solder-mask layers.
+    Native ``PT_NPTH`` mechanical mounting holes are ignored so they are never
+    misclassified as disabled electrical pads.
     """
+    enabled_layers = set(board.get_enabled_layers())
+    layer_name_cache: dict[BoardLayer.ValueType, str] = {}
     untracked_pads: list[ResolvedDisabledPad] = []
-    for footprint in board.GetFootprints():
-        for pad in footprint.Pads():
-            pad_uuid = str(pad.m_Uuid.AsString())
+
+    for footprint in board.get_footprints():
+        for pad in footprint.definition.pads:
+            pad_uuid = str(pad.id.value)
             if pad_uuid in tracked_uuids:
                 continue
-            if pad.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH:
+            if pad.pad_type == PadType.PT_NPTH:
                 continue
             if pad_has_removable_layers(pad):
                 continue
-            untracked_pads.append(_make_resolved_pad(board, pad, footprint, None))
+            untracked_pads.append(
+                _make_resolved_pad(
+                    board,
+                    pad,
+                    footprint,
+                    None,
+                    enabled_layers=enabled_layers,
+                    layer_name_cache=layer_name_cache,
+                )
+            )
 
     return _sort_resolved_pads(untracked_pads)
 
 
 def infer_default_layers_for_untracked_pad(
-    pad: pcbnew.PAD,
-    footprint: Optional[pcbnew.FOOTPRINT],
-) -> pcbnew.LSET:
-    """Infer sensible default layers when recovering a pad without stored metadata."""
-    pad_attribute = pad.GetAttribute()
-    if pad_attribute == pcbnew.PAD_ATTRIB_PTH:
-        return pcbnew.LSET(pad.PTHMask())
+    pad: Pad,
+    footprint: Optional[FootprintInstance],
+) -> list[BoardLayer.ValueType]:
+    """Infer sensible default layers when recovering a pad with no saved metadata."""
+    if pad.pad_type == PadType.PT_PTH:
+        return list(COPPER_LAYERS) + [BoardLayer.BL_F_Mask, BoardLayer.BL_B_Mask]
 
-    if pad_attribute == pcbnew.PAD_ATTRIB_CONN:
-        default_layers = pcbnew.LSET(pad.ConnSMDMask())
+    if pad.pad_type == PadType.PT_EDGE_CONNECTOR:
+        defaults = [BoardLayer.BL_F_Cu, BoardLayer.BL_F_Mask]
     else:
-        default_layers = pcbnew.LSET(pad.SMDMask())
+        defaults = [BoardLayer.BL_F_Cu, BoardLayer.BL_F_Mask, BoardLayer.BL_F_Paste]
 
-    if footprint is not None and footprint.IsFlipped():
-        default_layers.FlipStandardLayers()
-    return default_layers
+    if _footprint_is_flipped(footprint):
+        return flip_standard_layers(defaults)
+    return defaults
+
+
+def _commit_footprint_updates(
+    board: Board,
+    modified_footprints: list[FootprintInstance],
+    commit_message: str,
+) -> None:
+    """Apply modified ``FootprintInstance`` updates inside a single undo commit."""
+    commit = board.begin_commit()
+    try:
+        board.update_items(modified_footprints)
+        board.push_commit(commit, commit_message)
+    except Exception:
+        board.drop_commit(commit)
+        raise
 
 
 def disable_pads(
-    board: pcbnew.BOARD,
-    pads: Iterable[pcbnew.PAD],
+    board: Board,
+    pads: Iterable[Pad],
 ) -> OperationSummary:
     """Remove all copper, paste, and mask layers from ``pads`` and record their state."""
     _, active_records, did_change = reconcile_disabled_pads(board, persist_cleanup=False)
-    removed_layers_mask = build_removed_layers_mask()
+    pads_by_uuid, _, _ = index_board_pads(board)
+
     summary = OperationSummary()
     seen_uuids: set[str] = set()
-    modified_any = False
+    modified_footprints: dict[str, FootprintInstance] = {}
+    pads_to_deselect: list[Pad] = []
 
-    for pad in pads:
-        pad_uuid = str(pad.m_Uuid.AsString())
+    for requested_pad in pads:
+        pad_uuid = str(requested_pad.id.value)
         if pad_uuid in seen_uuids:
             continue
         seen_uuids.add(pad_uuid)
 
-        footprint = _get_parent_footprint(pad)
-        footprint_ref = str(footprint.GetReference()) if footprint is not None else ""
-        footprint_uuid = str(footprint.m_Uuid.AsString()) if footprint is not None else ""
-        pad_number = str(pad.GetNumber())
-        pad_label = _format_pad_label(footprint_ref, pad_number, pad)
+        live_entry = pads_by_uuid.get(pad_uuid)
+        if live_entry is None:
+            summary.warnings.append(f"Pad {pad_uuid} no longer exists on the board.")
+            continue
 
-        # Check tracked disabled state before checking for PAD_ATTRIB_NPTH because
-        # disabled PTH pads are temporarily converted to PAD_ATTRIB_NPTH so KiCad 10
-        # does not refill their copper layers on reload.
-        if pad_uuid in active_records and not pad_has_removable_layers(pad):
+        # Mutate the pad living inside its parent FootprintInstance so update_items persists it.
+        live_pad, footprint = live_entry
+        footprint_ref = _footprint_reference(footprint)
+        footprint_uuid = str(footprint.id.value)
+        pad_number = str(live_pad.number)
+        pad_label = _format_pad_label(footprint_ref, pad_number, live_pad)
+
+        # Check tracked disabled state BEFORE checking PT_NPTH because disabled PTH
+        # pads are temporarily switched to PT_NPTH so KiCad does not refill copper.
+        if pad_uuid in active_records and not pad_has_removable_layers(live_pad):
             existing_record = active_records[pad_uuid]
             existing_label = _format_pad_label(
                 footprint_ref or existing_record.footprint_ref,
                 existing_record.pad_number or pad_number,
-                pad,
+                live_pad,
             )
             summary.skipped_pads.append(f"{existing_label} (already disabled)")
             continue
 
-        # Skip mechanical NPTH mounting holes rather than stripping their pad definition.
-        original_attribute = int(pad.GetAttribute())
-        if original_attribute == pcbnew.PAD_ATTRIB_NPTH:
+        if live_pad.pad_type == PadType.PT_NPTH:
             summary.skipped_pads.append(f"{pad_label} (NPTH mounting hole)")
             continue
 
-        original_layer_set = pcbnew.LSET(pad.GetLayerSet())
-        disabled_layer_set = pcbnew.LSET(original_layer_set)
-        disabled_layer_set.RemoveLayerSet(removed_layers_mask)
+        original_layers = list(live_pad.padstack.layers)
+        disabled_layers = [layer_id for layer_id in original_layers if layer_id not in REMOVED_LAYERS]
+        removed_layers = [layer_id for layer_id in original_layers if layer_id in REMOVED_LAYERS]
 
-        removed_layer_set = pcbnew.LSET(original_layer_set)
-        removed_layer_set.RemoveLayerSet(disabled_layer_set)
-
-        if not list(removed_layer_set.Seq()):
-            # Already has no copper/paste/mask layers; never overwrite an existing snapshot.
+        if not removed_layers:
             summary.skipped_pads.append(f"{pad_label} (already disabled)")
             continue
 
@@ -681,136 +977,178 @@ def disable_pads(
             footprint_uuid=footprint_uuid,
             footprint_ref=footprint_ref,
             pad_number=pad_number,
-            footprint_flipped=bool(footprint.IsFlipped()) if footprint is not None else False,
-            fp_rel_pos_nm=_pad_relative_position_nm(pad),
-            pad_attribute=original_attribute,
-            original_layers=layer_set_to_canonical_names(original_layer_set),
-            original_layers_hex=str(original_layer_set.FmtHex()),
-            removed_layers=layer_set_to_canonical_names(removed_layer_set),
-            net_name=str(pad.GetNetname()),
-            pin_function=str(pad.GetPinFunction()),
-            pin_type=str(pad.GetPinType()),
+            footprint_flipped=_footprint_is_flipped(footprint),
+            fp_rel_pos_nm=compute_fp_relative_pos_nm(live_pad, footprint),
+            pad_type=_pad_type_to_name(live_pad.pad_type),
+            original_layers=layers_to_canonical_names(original_layers),
+            removed_layers=layers_to_canonical_names(removed_layers),
+            front_mask_mode=_solder_mask_mode_to_name(
+                live_pad.padstack.front_outer_layers.solder_mask_mode
+            ),
+            front_paste_mode=_solder_paste_mode_to_name(
+                live_pad.padstack.front_outer_layers.solder_paste_mode
+            ),
+            back_mask_mode=_solder_mask_mode_to_name(
+                live_pad.padstack.back_outer_layers.solder_mask_mode
+            ),
+            back_paste_mode=_solder_paste_mode_to_name(
+                live_pad.padstack.back_outer_layers.solder_paste_mode
+            ),
+            net_name=str(live_pad.net.name),
+            pin_name=str(live_pad.symbol_pin.name),
+            pin_type=_electrical_pin_type_to_name(live_pad.symbol_pin.type),
+            pin_no_connect=bool(live_pad.symbol_pin.no_connect),
         )
 
-        # KiCad 10 forcibly re-populates all copper layers on PAD_ATTRIB_PTH pads
-        # with empty layer sets during LoadBoard and Gerber export. Temporarily
-        # switching a disabled PTH pad to PAD_ATTRIB_NPTH keeps its layers empty
-        # and its drill/padstack/offset intact while leaving the unplated hole
-        # visible and selectable on canvas until Enable Pad restores PAD_ATTRIB_PTH.
-        if original_attribute == pcbnew.PAD_ATTRIB_PTH:
-            pad.SetAttribute(pcbnew.PAD_ATTRIB_NPTH)
-        # Apply layer stripping while leaving drill, shape, primitives, padstack, and net intact.
-        pad.SetLayerSet(disabled_layer_set)
-        if not list(pad.ViewGetLayers()):
-            # Avoid leaving an invisible pad selected with a stale ghost selection highlight.
-            pad.ClearSelected()
-        pad.SetModified()
+        # KiCad 10 and KiCad 11.0.0-rc1 forcibly refill copper layers on PT_PTH pads
+        # with empty layer lists during LoadBoard and Gerber export. Switching to
+        # PT_NPTH keeps layers empty while preserving drill, shape, size, and custom
+        # padstack definitions and keeping the unplated hole visible/selectable.
+        if live_pad.pad_type == PadType.PT_PTH:
+            live_pad.pad_type = PadType.PT_NPTH
+        live_pad.padstack.layers = disabled_layers
+
+        if not disabled_layers and live_pad.pad_type != PadType.PT_NPTH:
+            # Avoid leaving an invisible pad selected with a stale ghost highlight.
+            pads_to_deselect.append(live_pad)
 
         active_records[pad_uuid] = record
+        modified_footprints[footprint_uuid] = footprint
         summary.changed_pads.append(pad_label)
-        modified_any = True
 
-    if modified_any or did_change:
+    if modified_footprints:
+        _commit_footprint_updates(
+            board,
+            list(modified_footprints.values()),
+            commit_message=f"Disable {summary.changed_count} pad(s)",
+        )
+        if pads_to_deselect:
+            try:
+                board.remove_from_selection(pads_to_deselect)
+            except Exception:
+                # Ignore selection errors on headless servers with no active GUI selection.
+                pass
+
+    if modified_footprints or did_change:
         save_state_records(board, active_records)
-
-    if modified_any:
-        board.SetModified()
-        board.BuildConnectivity()
 
     return summary
 
 
 def enable_pads(
-    board: pcbnew.BOARD,
-    target_pads: Iterable[pcbnew.PAD],
+    board: Board,
+    target_pads: Iterable[Pad],
     allow_untracked: bool = True,
 ) -> OperationSummary:
-    """Restore previously disabled pads back to their original copper, paste, and mask layers."""
+    """Restore previously disabled pads back to their original layers and metadata."""
     _, active_records, did_change = reconcile_disabled_pads(board, persist_cleanup=False)
+    pads_by_uuid, _, _ = index_board_pads(board)
+    nets_by_name = {str(net.name): net for net in board.get_nets()}
+
     summary = OperationSummary()
     seen_uuids: set[str] = set()
-    modified_any = False
+    modified_footprints: dict[str, FootprintInstance] = {}
 
-    for pad in target_pads:
-        pad_uuid = str(pad.m_Uuid.AsString())
+    for requested_pad in target_pads:
+        pad_uuid = str(requested_pad.id.value)
         if pad_uuid in seen_uuids:
             continue
         seen_uuids.add(pad_uuid)
 
-        footprint = _get_parent_footprint(pad)
-        footprint_ref = str(footprint.GetReference()) if footprint is not None else ""
+        live_entry = pads_by_uuid.get(pad_uuid)
+        if live_entry is None:
+            summary.warnings.append(f"Pad {pad_uuid} no longer exists on the board.")
+            continue
+
+        live_pad, footprint = live_entry
+        footprint_ref = _footprint_reference(footprint)
+        footprint_uuid = str(footprint.id.value)
         record = active_records.get(pad_uuid)
 
         if record is not None:
             pad_label = _format_pad_label(
                 footprint_ref or record.footprint_ref,
-                record.pad_number or str(pad.GetNumber()),
-                pad,
+                record.pad_number or str(live_pad.number),
+                live_pad,
             )
-            restored_layer_set = canonical_names_to_layer_set(
-                record.original_layers,
-                fallback_hex=record.original_layers_hex,
-            )
-
-            if not list(restored_layer_set.Seq()):
+            restored_layers = canonical_names_to_layers(record.original_layers)
+            if not restored_layers:
                 summary.warnings.append(
-                    f"{pad_label}: stored layer list was empty; inferred default layers instead."
+                    f"{pad_label}: saved layer list was empty; inferred default layers instead."
                 )
-                restored_layer_set = infer_default_layers_for_untracked_pad(pad, footprint)
-            elif footprint is not None and footprint.IsFlipped() != record.footprint_flipped:
-                # Mirror standard front/back layers if the footprint changed sides while disabled.
-                restored_layer_set.FlipStandardLayers()
+                restored_pad_type = _name_to_pad_type(record.pad_type)
+                live_pad.pad_type = restored_pad_type
+                restored_layers = infer_default_layers_for_untracked_pad(live_pad, footprint)
+            else:
+                restored_pad_type = _name_to_pad_type(record.pad_type)
+                if _footprint_is_flipped(footprint) != record.footprint_flipped:
+                    # Mirror standard front/back layers if the footprint changed sides.
+                    restored_layers = flip_standard_layers(restored_layers)
+                live_pad.pad_type = restored_pad_type
 
-            # Critical KiCad 10 ordering: restore the original pad attribute (e.g.,
-            # PAD_ATTRIB_NPTH -> PAD_ATTRIB_PTH) and layers FIRST so CanHaveNumber()
-            # becomes True before restoring the pad number string.
-            if int(pad.GetAttribute()) != record.pad_attribute:
-                pad.SetAttribute(record.pad_attribute)
-            pad.SetLayerSet(restored_layer_set)
+            # Restore layers and pad type alongside pad number, outer layer modes,
+            # symbol pin info, and net; KiCad 11 applies all fields in one footprint update.
+            live_pad.padstack.layers = restored_layers
+            live_pad.padstack.front_outer_layers.solder_mask_mode = _name_to_solder_mask_mode(
+                record.front_mask_mode
+            )
+            live_pad.padstack.front_outer_layers.solder_paste_mode = _name_to_solder_paste_mode(
+                record.front_paste_mode
+            )
+            live_pad.padstack.back_outer_layers.solder_mask_mode = _name_to_solder_mask_mode(
+                record.back_mask_mode
+            )
+            live_pad.padstack.back_outer_layers.solder_paste_mode = _name_to_solder_paste_mode(
+                record.back_paste_mode
+            )
 
-            if record.pad_number and not str(pad.GetNumber()):
-                pad.SetNumber(record.pad_number)
-            if record.pin_function and not str(pad.GetPinFunction()):
-                pad.SetPinFunction(record.pin_function)
-            if record.pin_type and not str(pad.GetPinType()):
-                pad.SetPinType(record.pin_type)
-            if record.net_name and pad.GetNetCode() == 0:
-                net_info = board.FindNet(record.net_name)
-                if net_info is not None:
-                    pad.SetNet(net_info)
+            if record.pad_number and not str(live_pad.number):
+                live_pad.number = record.pad_number
+
+            if record.pin_name and not str(live_pad.symbol_pin.name):
+                live_pad.symbol_pin.name = record.pin_name
+            if record.pin_type != "EPT_UNKNOWN" and live_pad.symbol_pin.type == 0:
+                live_pad.symbol_pin.type = _name_to_electrical_pin_type(record.pin_type)
+            if record.pin_no_connect and not live_pad.symbol_pin.no_connect:
+                live_pad.symbol_pin.no_connect = True
+
+            if record.net_name and not str(live_pad.net.name):
+                target_net: Optional[Net] = nets_by_name.get(record.net_name)
+                if target_net is not None:
+                    live_pad.net = target_net
                 else:
                     summary.warnings.append(
                         f"{pad_label}: saved net '{record.net_name}' no longer exists on board."
                     )
 
             del active_records[pad_uuid]
-            pad.SetModified()
+            modified_footprints[footprint_uuid] = footprint
             summary.changed_pads.append(pad_label)
-            modified_any = True
         elif (
             allow_untracked
-            and pad.GetAttribute() != pcbnew.PAD_ATTRIB_NPTH
-            and not pad_has_removable_layers(pad)
+            and live_pad.pad_type != PadType.PT_NPTH
+            and not pad_has_removable_layers(live_pad)
         ):
-            pad_label = _format_pad_label(footprint_ref, str(pad.GetNumber()), pad)
-            restored_layer_set = infer_default_layers_for_untracked_pad(pad, footprint)
-            pad.SetLayerSet(restored_layer_set)
-            pad.SetModified()
+            pad_label = _format_pad_label(footprint_ref, str(live_pad.number), live_pad)
+            live_pad.padstack.layers = infer_default_layers_for_untracked_pad(live_pad, footprint)
+            modified_footprints[footprint_uuid] = footprint
             summary.changed_pads.append(f"{pad_label} (inferred defaults)")
             summary.warnings.append(
                 f"{pad_label}: had no saved metadata, so default pad layers were restored."
             )
-            modified_any = True
         else:
-            pad_label = _format_pad_label(footprint_ref, str(pad.GetNumber()), pad)
+            pad_label = _format_pad_label(footprint_ref, str(live_pad.number), live_pad)
             summary.skipped_pads.append(f"{pad_label} (not disabled)")
 
-    if modified_any or did_change:
-        save_state_records(board, active_records)
+    if modified_footprints:
+        _commit_footprint_updates(
+            board,
+            list(modified_footprints.values()),
+            commit_message=f"Enable {summary.changed_count} pad(s)",
+        )
 
-    if modified_any:
-        board.SetModified()
-        board.BuildConnectivity()
+    if modified_footprints or did_change:
+        save_state_records(board, active_records)
 
     return summary
 
@@ -820,11 +1158,7 @@ def filter_resolved_pads(
     pad_number_spec: str = "",
     footprint_refs: Optional[Iterable[str]] = None,
 ) -> list[ResolvedDisabledPad]:
-    """Filter ``resolved_pads`` by optional footprint references and pad-number spec.
-
-    Exact pad-number matches take precedence per token; if a token has no exact
-    match in the candidate pool, case-insensitive matching is used as a fallback.
-    """
+    """Filter ``resolved_pads`` by optional footprint references and pad-number spec."""
     allowed_refs = {str(ref) for ref in footprint_refs} if footprint_refs is not None else None
     pool = [
         entry
@@ -841,7 +1175,7 @@ def filter_resolved_pads(
     if not requested_tokens:
         return []
 
-    exact_matched_uuids: set[str] = set()
+    matched_uuids: set[str] = set()
     matched_pads: list[ResolvedDisabledPad] = []
 
     for token in requested_tokens:
@@ -853,16 +1187,16 @@ def filter_resolved_pads(
             selected_matches = [entry for entry in pool if entry.pad_number.lower() == token_lower]
 
         for entry in selected_matches:
-            entry_uuid = str(entry.pad.m_Uuid.AsString())
-            if entry_uuid not in exact_matched_uuids:
-                exact_matched_uuids.add(entry_uuid)
+            entry_uuid = str(entry.pad.id.value)
+            if entry_uuid not in matched_uuids:
+                matched_uuids.add(entry_uuid)
                 matched_pads.append(entry)
 
     return _sort_resolved_pads(matched_pads)
 
 
 def enable_pads_by_number(
-    board: pcbnew.BOARD,
+    board: Board,
     pad_number_spec: str,
     footprint_refs: Optional[Iterable[str]] = None,
     include_untracked: bool = False,
@@ -871,7 +1205,7 @@ def enable_pads_by_number(
     tracked_pads, _, _ = reconcile_disabled_pads(board, persist_cleanup=True)
     candidates = list(tracked_pads)
     if include_untracked:
-        tracked_uuids = {str(entry.pad.m_Uuid.AsString()) for entry in tracked_pads}
+        tracked_uuids = {str(entry.pad.id.value) for entry in tracked_pads}
         candidates.extend(find_untracked_disabled_pads(board, tracked_uuids))
 
     matched_entries = filter_resolved_pads(
@@ -895,52 +1229,24 @@ def enable_pads_by_number(
 
 
 def get_selected_pads_and_footprints(
-    board: pcbnew.BOARD,
-) -> tuple[list[pcbnew.PAD], list[pcbnew.FOOTPRINT]]:
-    """Collect currently selected pads and footprints, deduplicated by UUID.
-
-    Uses ``pcbnew.GetCurrentSelection()`` inside KiCad's GUI and falls back to
-    scanning ``IsSelected()`` flags on ``board`` when ``GetCurrentSelection()``
-    returns empty (such as in headless tests or programmatic selections).
-    """
-    selected_pads: list[pcbnew.PAD] = []
-    selected_footprints: list[pcbnew.FOOTPRINT] = []
+    board: Board,
+) -> tuple[list[Pad], list[FootprintInstance]]:
+    """Return currently selected pads and footprints, deduplicated by UUID."""
+    selected_pads: list[Pad] = []
+    selected_footprints: list[FootprintInstance] = []
     seen_pad_uuids: set[str] = set()
     seen_fp_uuids: set[str] = set()
 
-    raw_selection = []
-    try:
-        raw_selection = list(pcbnew.GetCurrentSelection())
-    except Exception:
-        raw_selection = []
-
-    for item in raw_selection:
-        item_class = str(item.GetClass())
-        if item_class == "PAD":
-            pad = pcbnew.Cast_to_PAD(item)
-            pad_uuid = str(pad.m_Uuid.AsString())
+    for item in board.get_selection():
+        if isinstance(item, Pad):
+            pad_uuid = str(item.id.value)
             if pad_uuid not in seen_pad_uuids:
                 seen_pad_uuids.add(pad_uuid)
-                selected_pads.append(pad)
-        elif item_class == "FOOTPRINT":
-            footprint = pcbnew.Cast_to_FOOTPRINT(item)
-            fp_uuid = str(footprint.m_Uuid.AsString())
+                selected_pads.append(item)
+        elif isinstance(item, FootprintInstance):
+            fp_uuid = str(item.id.value)
             if fp_uuid not in seen_fp_uuids:
                 seen_fp_uuids.add(fp_uuid)
-                selected_footprints.append(footprint)
-
-    if not selected_pads and not selected_footprints:
-        for footprint in board.GetFootprints():
-            if footprint.IsSelected():
-                fp_uuid = str(footprint.m_Uuid.AsString())
-                if fp_uuid not in seen_fp_uuids:
-                    seen_fp_uuids.add(fp_uuid)
-                    selected_footprints.append(footprint)
-            for pad in footprint.Pads():
-                if pad.IsSelected():
-                    pad_uuid = str(pad.m_Uuid.AsString())
-                    if pad_uuid not in seen_pad_uuids:
-                        seen_pad_uuids.add(pad_uuid)
-                        selected_pads.append(pad)
+                selected_footprints.append(item)
 
     return selected_pads, selected_footprints
