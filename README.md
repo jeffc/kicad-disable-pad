@@ -8,6 +8,11 @@ A KiCad 10 ActionPlugin that provides two toolbar/menu actions:
 - **Disable Pad** — removes selected pad(s) from every copper (`*.Cu`), solder paste (`F.Paste`, `B.Paste`), and solder mask (`F.Mask`, `B.Mask`) layer while saving a reversible snapshot inside the board file.
 - **Enable Pad** — restores previously disabled pad(s) to their exact original layers, pad number, net name, pin function, and pin type, either immediately from the current selection or via an interactive dialog with footprint filtering, pad-number / range entry, and viewport focusing.
 
+
+
+https://github.com/user-attachments/assets/49493c69-72af-453d-aa35-a0e945111024
+
+
 ## Installation (KiCad 10)
 
 Clone this repository and copy or symlink the `disable_pad/` directory into KiCad 10's user scripting plugins folder:
